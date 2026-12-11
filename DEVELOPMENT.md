@@ -307,6 +307,8 @@ bridge/              the local Bluetooth bridge (own npm package: CLI, WebSocket
 scripts/             dev-only Bluetooth smoke check (not part of the app)
 src/lib/state/       Svelte 5 rune stores (printer connection, photo editor)
 src/lib/components/  thin UI: paper preview, controls, device panel, print panel, Advanced panel
+static/              favicon, PWA icons (any, maskable, apple-touch) and manifest.webmanifest:
+                     installable to the home screen, deliberately without a service worker
 docs/screenshots/    README screenshot
 .github/workflows/   GitHub Pages deploy
 ```
