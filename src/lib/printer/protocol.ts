@@ -1,0 +1,747 @@
+/**
+ * The printer's USB protocol, as verified on real hardware with `usb_print.py`.
+ *
+ *   command   "cmd json\n" + {"method":…,"params":…,"id":n}      (plain ASCII, no handshake)
+ *   reply     a bare JSON line, {"result":…,"id":n}. Unknown methods get no reply at all.
+ *   data      "cmd data EXTLEN=<len+4>\n" + job_id as uint32 LE + up to 10208 JPEG bytes
+ *   data ack  "cmd data EXTLEN=<len+4> OK", awaited after every packet
+ *
+ * Framework-free. Everything that reaches the transport goes through `PrinterClient`, which
+ * can only produce: the four core commands, the commands of settings-registry entries marked
+ * 'verified', and data packets for the job it just created. guard.ts is the floor under that.
+ */
+import { JOB, TIMING, TRANSFER } from './config';
+import { describeErrorCode, errorCodeOf } from './error-codes';
+import { PrinterError, isPrinterError } from './errors';
+import { assertNotDenylisted } from './guard';
+import {
+	SETTINGS,
+	assertWritable,
+	commandKey,
+	parseSettingValues,
+	type SettingEntry,
+	type SettingValue,
+	type SettingValues
+} from './settings';
+import type { Transport } from './transport';
+import type {
+	DeviceInfo,
+	JobInfo,
+	MixedStatus,
+	PrintProgress,
+	PrintResult,
+	WireLogEntry
+} from './types';
+
+const encoder = new TextEncoder();
+
+/* ------------------------------------------------------------------ framing */
+
+export function encodeJsonCommand(
+	method: string,
+	params: unknown,
+	id: number
+): Uint8Array<ArrayBuffer> {
+	return encoder.encode(`cmd json\n${JSON.stringify({ method, params, id })}`);
+}
+
+/** One image packet: ASCII header, job id as uint32 little-endian, then the JPEG slice. */
+export function encodeDataPacket(jobId: number, chunk: Uint8Array): Uint8Array<ArrayBuffer> {
+	const extLen = chunk.length + 4;
+	const header = encoder.encode(`cmd data EXTLEN=${extLen}\n`);
+	const packet = new Uint8Array(header.length + extLen);
+	packet.set(header, 0);
+	new DataView(packet.buffer).setUint32(header.length, jobId, true);
+	packet.set(chunk, header.length + 4);
+	return packet;
+}
+
+/** The exact acknowledgement the printer sends for a data packet with this EXTLEN. */
+export function dataAckLine(extLen: number): string {
+	return `cmd data EXTLEN=${extLen} OK`;
+}
+
+export function splitChunks(data: Uint8Array, size: number = TRANSFER.chunkSize): Uint8Array[] {
+	if (!Number.isInteger(size) || size <= 0) throw new RangeError('chunk size must be positive');
+	const chunks: Uint8Array[] = [];
+	for (let offset = 0; offset < data.length; offset += size) {
+		chunks.push(data.subarray(offset, offset + size));
+	}
+	return chunks;
+}
+
+/* ---------------------------------------------------------------- allowlist */
+
+const PRINT_JOB_KEYS = ['channel', 'copies', 'file_size', 'job_type', 'media_size', 'media_type'];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isJobId(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function isPositiveInteger(value: unknown): boolean {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isAllowedPrintJob(params: unknown): boolean {
+	if (!isPlainObject(params)) return false;
+	const keys = Object.keys(params).sort();
+	if (keys.length !== PRINT_JOB_KEYS.length || keys.some((key, i) => key !== PRINT_JOB_KEYS[i])) {
+		return false;
+	}
+	return (
+		params.job_type === 0 &&
+		isPositiveInteger(params.media_size) &&
+		isPositiveInteger(params.media_type) &&
+		isPositiveInteger(params.copies) &&
+		isPositiveInteger(params.channel) &&
+		isPositiveInteger(params.file_size)
+	);
+}
+
+/** The four commands the print flow itself needs, with exactly the verified parameters. */
+function isCoreCommand(method: string, params: unknown): boolean {
+	switch (method) {
+		case 'get_prop':
+			return Array.isArray(params) && params.length === 1 && params[0] === 'device_info';
+		case 'mixed_status':
+			return isPlainObject(params) && Object.keys(params).length === 0;
+		case 'print_job':
+			return isAllowedPrintJob(params);
+		case 'job_info':
+			return Array.isArray(params) && params.length === 1 && isJobId(params[0]);
+		default:
+			return false;
+	}
+}
+
+/** A read or write that belongs to a settings-registry entry marked 'verified'. */
+function isVerifiedSettingCommand(
+	method: string,
+	params: unknown,
+	registry: readonly SettingEntry[]
+): boolean {
+	// Jobs are only ever created by print(), after the idle check.
+	if (method === 'print_job') return false;
+	const key = commandKey({ method, params });
+	return registry.some(
+		(entry) =>
+			entry.status === 'verified' &&
+			((entry.read !== undefined && commandKey(entry.read) === key) ||
+				(entry.write !== undefined && entry.write.method === method))
+	);
+}
+
+/**
+ * The only JSON commands this app may send:
+ *
+ *   core      get_prop ["device_info"] · mixed_status {} · print_job {job_type: 0, …} · job_info [id]
+ *   settings  the read/write command of a registry entry whose status is 'verified'
+ *
+ * Today the verified settings are read-only: get_prop ["big_data"] and device_status {}.
+ *
+ * Everything else throws before a single byte is written: unverified entries (cancel_job,
+ * resume_printer, confirm_job, clean, clean_data), any set_* or other get_prop that no
+ * verified entry declares, and everything on the hard denylist (firmware, OTA, reset,
+ * reboot, service modes, …), which stays refused even if a registry entry asks for it. The
+ * debug shell is unreachable anyway: only "cmd json" and "cmd data" frames are ever built.
+ */
+export function assertAllowedCommand(
+	method: string,
+	params: unknown,
+	registry: readonly SettingEntry[] = SETTINGS
+): void {
+	assertNotDenylisted(method, params);
+	if (isCoreCommand(method, params) || isVerifiedSettingCommand(method, params, registry)) return;
+	throw new PrinterError(
+		'forbidden',
+		`Refusing to send ${JSON.stringify(method)} with these parameters: not on the allowlist.`,
+		{ method, params }
+	);
+}
+
+/* ------------------------------------------------------------- status check */
+
+/** Printing is only allowed while `mixed_status` says `category: "idle"` and `error: 0`. */
+export function isReadyToPrint(status: MixedStatus | null | undefined): boolean {
+	return isPlainObject(status) && status.category === 'idle' && status.error === 0;
+}
+
+export function assertReadyToPrint(status: MixedStatus | null | undefined): void {
+	if (isReadyToPrint(status)) return;
+	let seen = 'no usable status';
+	if (isPlainObject(status)) {
+		const { category, error } = status;
+		seen =
+			typeof error === 'number' && error !== 0
+				? describeErrorCode(error)
+				: `category ${JSON.stringify(category)}, error ${JSON.stringify(error)}`;
+	}
+	throw new PrinterError(
+		'not-ready',
+		`Printer is not ready: ${seen}. It must be idle with error 0. Nothing was sent.`,
+		status
+	);
+}
+
+function isFailedJobState(state: string): boolean {
+	const s = state.toLowerCase();
+	return s === 'canceled' || s === 'cancelled' || s === 'aborted' || s.includes('error');
+}
+
+function assertJpeg(data: Uint8Array): void {
+	if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) {
+		throw new PrinterError('bad-image', 'The image to print is not a JPEG. Nothing was sent.');
+	}
+}
+
+/* ------------------------------------------------------------ reply parsing */
+
+/** Index just past the `}` that closes the `{` at `start`, or -1 if it has not arrived yet. */
+function endOfObject(text: string, start: number): number {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = start; i < text.length; i++) {
+		const ch = text[i];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === '\\') escaped = true;
+			else if (ch === '"') inString = false;
+		} else if (ch === '"') {
+			inString = true;
+		} else if (ch === '{') {
+			depth++;
+		} else if (ch === '}') {
+			depth--;
+			if (depth === 0) return i + 1;
+		}
+	}
+	return -1;
+}
+
+/**
+ * Find the complete JSON reply carrying `id` in the receive buffer. Replies are not assumed to
+ * end with a newline or to arrive in one read. Complete objects with another id (late answers
+ * to requests that already timed out) are skipped.
+ */
+export function findJsonReply(
+	buffer: string,
+	id: number
+): { reply: Record<string, unknown>; end: number } | null {
+	let from = 0;
+	for (;;) {
+		const start = buffer.indexOf('{', from);
+		if (start < 0) return null;
+		const end = endOfObject(buffer, start);
+		if (end < 0) return null; // incomplete: wait for more bytes
+		try {
+			const parsed: unknown = JSON.parse(buffer.slice(start, end));
+			if (isPlainObject(parsed) && parsed.id === id) return { reply: parsed, end };
+		} catch {
+			// not JSON after all; keep scanning
+		}
+		from = end;
+	}
+}
+
+/* ------------------------------------------------------------------- client */
+
+export type Timing = { [K in keyof typeof TIMING]: number };
+
+export interface PrinterClientOptions {
+	/** Override timeouts (tests). */
+	timing?: Partial<Timing>;
+	/** First request id. Defaults to a per-session random base so stale replies never match. */
+	firstId?: number;
+	/** Receives every command, reply and note. Image bytes are never logged. */
+	log?: (entry: WireLogEntry) => void;
+	/** Settings registry to enforce. Defaults to the real one; tests pass their own. */
+	settings?: readonly SettingEntry[];
+}
+
+type Scan<T> = { done: true; value: T; end: number } | { done: false; unexpected?: string };
+
+interface Waiter {
+	check(): void;
+	fail(error: Error): void;
+}
+
+const MAX_RX_CHARS = 65536;
+
+export class PrinterClient {
+	/** Called once when the connection ends (with an error if the device went away). */
+	onClose: ((error?: Error) => void) | null = null;
+
+	readonly #transport: Transport;
+	readonly #timing: Timing;
+	readonly #log: ((entry: WireLogEntry) => void) | undefined;
+	readonly #registry: readonly SettingEntry[];
+	readonly #decoder = new TextDecoder();
+	/** Read commands declared by the registry, and the last full reply to each of them. */
+	readonly #readKeys: ReadonlySet<string>;
+	readonly #replies = new Map<string, unknown>();
+	readonly #repliedAt = new Map<string, number>();
+
+	#rx = '';
+	#waiter: Waiter | null = null;
+	#queue: Promise<unknown> = Promise.resolve();
+	#nextId: number;
+	#closed = false;
+	#printing = false;
+	#activeJobId: number | null = null;
+
+	constructor(transport: Transport, options: PrinterClientOptions = {}) {
+		this.#transport = transport;
+		this.#timing = { ...TIMING, ...options.timing };
+		this.#log = options.log;
+		this.#registry = options.settings ?? SETTINGS;
+		this.#readKeys = new Set(
+			this.#registry.flatMap((entry) => (entry.read ? [commandKey(entry.read)] : []))
+		);
+		this.#nextId = options.firstId ?? 1000 + Math.floor(Math.random() * 900000);
+		transport.start(
+			(chunk) => this.#onData(chunk),
+			(error) => this.#onClosed(error)
+		);
+	}
+
+	get closed(): boolean {
+		return this.#closed;
+	}
+
+	get printing(): boolean {
+		return this.#printing;
+	}
+
+	/** `get_prop ["device_info"]`: firmware, hardware revision, SKU, MAC… */
+	async getDeviceInfo(): Promise<DeviceInfo> {
+		const { result } = await this.#exclusive(() =>
+			this.#rpc('get_prop', ['device_info'], this.#timing.rpcMs)
+		);
+		const info = Array.isArray(result) ? result[0] : undefined;
+		if (!isPlainObject(info)) {
+			throw new PrinterError('unexpected-reply', 'device_info came back in an unknown shape.', result);
+		}
+		return info;
+	}
+
+	/** `mixed_status {}`: printer state, error code, battery. */
+	async getStatus(): Promise<MixedStatus> {
+		return this.#exclusive(() => this.#status());
+	}
+
+	/** `job_info [job_id]`. Null if the printer does not list the job. */
+	async getJobInfo(jobId: number): Promise<JobInfo | null> {
+		const { result } = await this.#exclusive(() =>
+			this.#rpc('job_info', [jobId], this.#timing.jobInfoMs)
+		);
+		const first = Array.isArray(result) ? result[0] : undefined;
+		return isPlainObject(first) ? first : null;
+	}
+
+	/* ---------------------------------------------------------------- settings */
+
+	/** Values of all verified, readable registry rows, parsed from the replies seen so far. */
+	settingValues(): SettingValues {
+		return parseSettingValues(this.#replies, this.#registry);
+	}
+
+	/**
+	 * Ask the printer for every verified, readable registry row, one request per distinct read
+	 * command. Commands answered less than `maxAgeMs` ago are not repeated (`Infinity`: only
+	 * ask what was never answered). A row the printer does not answer is left empty; it does
+	 * not fail the rest.
+	 */
+	async refreshSettings(options: { maxAgeMs?: number } = {}): Promise<SettingValues> {
+		const maxAgeMs = options.maxAgeMs ?? 0;
+		const commands = new Map<string, { method: string; params: unknown }>();
+		for (const entry of this.#registry) {
+			if (entry.status !== 'verified' || !entry.read) continue;
+			const key = commandKey(entry.read);
+			const answeredAt = this.#repliedAt.get(key);
+			if (answeredAt !== undefined && Date.now() - answeredAt < maxAgeMs) continue;
+			commands.set(key, { method: entry.read.method, params: entry.read.params });
+		}
+		for (const [key, { method, params }] of commands) {
+			try {
+				await this.#exclusive(() => this.#rpc(method, params, this.#timing.rpcMs));
+			} catch (error) {
+				if (this.#closed) throw error;
+				this.#replies.delete(key);
+				this.#repliedAt.delete(key);
+				this.#note('note', `no value for ${key}: ${messageOf(error)}`);
+			}
+		}
+		return this.settingValues();
+	}
+
+	/**
+	 * Change a setting or run an action from the registry. Only entries marked 'verified' are
+	 * ever sent; for anything else this throws before the transport is touched.
+	 */
+	async writeSetting(id: string, value: SettingValue = null): Promise<unknown> {
+		const entry = this.#registry.find((candidate) => candidate.id === id);
+		const write = assertWritable(entry, id, value);
+		const params = write.params(value);
+		assertAllowedCommand(write.method, params, this.#registry);
+		const { result } = await this.#exclusive(() =>
+			this.#rpc(write.method, params, this.#timing.rpcMs)
+		);
+		const read = entry?.read;
+		if (read) {
+			// Read the value back so the panel shows what the printer actually stored.
+			await this.#exclusive(() => this.#rpc(read.method, read.params, this.#timing.rpcMs)).catch(
+				() => {}
+			);
+		}
+		return result;
+	}
+
+	/**
+	 * Print one JPEG: check the printer is idle, create the job, send the data chunk by chunk
+	 * (waiting for each OK), then poll until the job is finished.
+	 *
+	 * Stops at the first unexpected answer and never sends cancel, resume or anything else to
+	 * "recover": the printer is left as it is and the error says where things stopped.
+	 */
+	async print(
+		jpeg: Uint8Array,
+		onProgress: (progress: PrintProgress) => void = () => {}
+	): Promise<PrintResult> {
+		assertJpeg(jpeg);
+		if (this.#printing) throw new PrinterError('busy', 'A print is already in progress.');
+		this.#printing = true;
+		try {
+			// One uninterrupted turn on the wire for check + create + data, so nothing else
+			// (a status refresh, say) can slip in between the idle check and the last chunk.
+			const { jobId, chunks } = await this.#exclusive(() => this.#sendJob(jpeg, onProgress));
+			await this.#waitForJob(jobId, onProgress);
+			const status = await this.getStatus().catch(() => null);
+			return { jobId, jobState: 'finished', bytes: jpeg.length, chunks, status };
+		} finally {
+			this.#printing = false;
+			this.#activeJobId = null;
+		}
+	}
+
+	/** Release the USB interface and close the device. */
+	async close(): Promise<void> {
+		try {
+			await this.#transport.close();
+		} finally {
+			this.#onClosed();
+		}
+	}
+
+	/* -------------------------------------------------------------- print job */
+
+	async #sendJob(
+		jpeg: Uint8Array,
+		onProgress: (progress: PrintProgress) => void
+	): Promise<{ jobId: number; chunks: number }> {
+		onProgress({ phase: 'checking' });
+		assertReadyToPrint(await this.#status());
+
+		const totalBytes = jpeg.length;
+		onProgress({ phase: 'creating', totalBytes });
+		const { result: created } = await this.#rpc(
+			'print_job',
+			{ ...JOB, file_size: totalBytes },
+			this.#timing.rpcMs
+		);
+		const jobId = isPlainObject(created) ? created.job_id : undefined;
+		if (!isJobId(jobId)) {
+			throw new PrinterError(
+				'unexpected-reply',
+				'print_job did not return a job_id. No image data was sent.',
+				created
+			);
+		}
+		this.#activeJobId = jobId;
+
+		const chunks = splitChunks(jpeg, TRANSFER.chunkSize);
+		const totalChunks = chunks.length;
+		let bytesSent = 0;
+		onProgress({ phase: 'sending', jobId, chunk: 0, totalChunks, bytesSent, totalBytes });
+		for (let i = 0; i < totalChunks; i++) {
+			await this.#sendChunk(jobId, chunks[i], i + 1, totalChunks);
+			bytesSent += chunks[i].length;
+			onProgress({ phase: 'sending', jobId, chunk: i + 1, totalChunks, bytesSent, totalBytes });
+		}
+		return { jobId, chunks: totalChunks };
+	}
+
+	async #sendChunk(jobId: number, chunk: Uint8Array, n: number, total: number): Promise<void> {
+		if (jobId !== this.#activeJobId) {
+			throw new PrinterError(
+				'forbidden',
+				'Refusing to send image data for a job this session did not just create.'
+			);
+		}
+		const extLen = chunk.length + 4;
+		const ack = dataAckLine(extLen);
+		const where = `chunk ${n}/${total}`;
+		const stopped = 'The transfer was stopped; nothing was cancelled on the printer.';
+
+		this.#assertOpen();
+		this.#discardStale();
+		this.#note('tx', `cmd data EXTLEN=${extLen} [job ${jobId}, ${where}, ${chunk.length} bytes]`);
+		await this.#write(encodeDataPacket(jobId, chunk));
+		await this.#awaitRx<void>(
+			(buffer) => {
+				const at = buffer.indexOf(ack);
+				if (at >= 0) return { done: true, value: undefined, end: at + ack.length };
+				return { done: false, unexpected: buffer.trim() === '' ? undefined : buffer };
+			},
+			{
+				timeoutMs: this.#timing.ackMs,
+				settleMs: this.#timing.ackSettleMs,
+				onTimeout: () =>
+					new PrinterError(
+						'timeout',
+						`No OK from the printer for ${where} within ${seconds(this.#timing.ackMs)}. ${stopped}`
+					),
+				onUnexpected: (text) =>
+					new PrinterError(
+						'unexpected-reply',
+						`The printer answered ${where} with ${JSON.stringify(clip(text))} instead of "${ack}". ${stopped}`,
+						text
+					)
+			}
+		);
+	}
+
+	async #waitForJob(jobId: number, onProgress: (progress: PrintProgress) => void): Promise<void> {
+		const deadline = Date.now() + this.#timing.jobTimeoutMs;
+		let lastState: string | null = null;
+		for (;;) {
+			let jobState: string | null = null;
+			try {
+				const info = await this.getJobInfo(jobId);
+				jobState = typeof info?.job_state === 'string' ? info.job_state : null;
+			} catch (error) {
+				// A poll the busy printer did not answer is not fatal; anything else is.
+				if (!isPrinterError(error, 'timeout') || this.#closed) throw error;
+			}
+			if (jobState !== null) lastState = jobState;
+			onProgress({ phase: 'printing', jobId, jobState });
+
+			if (jobState === 'finished') return;
+			if (jobState !== null && isFailedJobState(jobState)) {
+				throw new PrinterError('job-failed', `The printer reports the job as "${jobState}".`, jobState);
+			}
+			if (Date.now() >= deadline) {
+				throw new PrinterError(
+					'job-failed',
+					`The job did not finish within ${seconds(this.#timing.jobTimeoutMs)} ` +
+						`(last state: ${lastState ? `"${lastState}"` : 'none reported'}). ` +
+						'Nothing was cancelled on the printer.',
+					lastState
+				);
+			}
+			await sleep(this.#timing.pollIntervalMs);
+		}
+	}
+
+	/* -------------------------------------------------------------- requests */
+
+	async #status(): Promise<MixedStatus> {
+		const { result } = await this.#rpc('mixed_status', {}, this.#timing.rpcMs);
+		if (!isPlainObject(result)) {
+			throw new PrinterError('unexpected-reply', 'mixed_status came back in an unknown shape.', result);
+		}
+		return result;
+	}
+
+	/**
+	 * The single place a JSON command is written. Callers must hold the queue. Resolves with
+	 * the full reply object; rejects on timeout, on a JSON `error`, or if there is no `result`.
+	 */
+	async #rpc(
+		method: string,
+		params: unknown,
+		timeoutMs: number
+	): Promise<Record<string, unknown> & { result: unknown }> {
+		assertAllowedCommand(method, params, this.#registry);
+		this.#assertOpen();
+		const id = this.#nextId++;
+		this.#discardStale();
+		const frame = encodeJsonCommand(method, params, id);
+		this.#note('tx', `cmd json ${JSON.stringify({ method, params, id })}`);
+		await this.#write(frame);
+
+		const reply = await this.#awaitRx<Record<string, unknown>>(
+			(buffer) => {
+				const found = findJsonReply(buffer, id);
+				return found ? { done: true, value: found.reply, end: found.end } : { done: false };
+			},
+			{
+				timeoutMs,
+				onTimeout: () =>
+					new PrinterError('timeout', `No reply to ${method} within ${seconds(timeoutMs)}.`)
+			}
+		);
+		if (reply.error !== undefined && reply.error !== null) {
+			const code = errorCodeOf(reply.error);
+			const reason = code === null ? clip(JSON.stringify(reply.error)) : describeErrorCode(code);
+			throw new PrinterError('rpc', `The printer rejected ${method}: ${reason}`, reply);
+		}
+		if (!('result' in reply)) {
+			throw new PrinterError('unexpected-reply', `The reply to ${method} has no result.`, reply);
+		}
+		const key = commandKey({ method, params });
+		if (this.#readKeys.has(key)) {
+			this.#replies.set(key, reply);
+			this.#repliedAt.set(key, Date.now());
+		}
+		return reply as Record<string, unknown> & { result: unknown };
+	}
+
+	/** One request (or one whole job transfer) on the wire at a time. */
+	#exclusive<T>(task: () => Promise<T>): Promise<T> {
+		const run = this.#queue.then(task);
+		this.#queue = run.catch(() => {});
+		return run;
+	}
+
+	async #write(frame: Uint8Array<ArrayBuffer>): Promise<void> {
+		const writeMs = this.#timing.writeMs;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const sent = this.#transport.send(frame);
+		sent.catch(() => {}); // handled through the race below
+		try {
+			await Promise.race([
+				sent,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(
+						() =>
+							reject(
+								new PrinterError(
+									'timeout',
+									`The printer did not accept data within ${seconds(writeMs)}. The connection was closed.`
+								)
+							),
+						writeMs
+					);
+				})
+			]);
+		} catch (error) {
+			if (isPrinterError(error, 'timeout')) {
+				// transferOut cannot be cancelled; closing the device is the only way to abort it.
+				void this.close().catch(() => {});
+				throw error;
+			}
+			if (this.#closed) throw this.#closedError();
+			throw new PrinterError('transport', `USB write failed: ${messageOf(error)}`, error);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * Wait until `scan` finds what it is looking for in the receive buffer, with a timeout.
+	 * The reader loop keeps running regardless; this only watches the buffer.
+	 */
+	#awaitRx<T>(
+		scan: (buffer: string) => Scan<T>,
+		options: {
+			timeoutMs: number;
+			onTimeout: () => Error;
+			/** If set, text that is not the expected reply fails the wait once it has settled. */
+			settleMs?: number;
+			onUnexpected?: (text: string) => Error;
+		}
+	): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			let settleTimer: ReturnType<typeof setTimeout> | undefined;
+			const settle = (action: () => void) => {
+				clearTimeout(timer);
+				clearTimeout(settleTimer);
+				this.#waiter = null;
+				action();
+			};
+			const timer = setTimeout(() => settle(() => reject(options.onTimeout())), options.timeoutMs);
+
+			const check = () => {
+				const result = scan(this.#rx);
+				if (result.done) {
+					this.#rx = this.#rx.slice(result.end);
+					settle(() => resolve(result.value));
+					return;
+				}
+				const { unexpected } = result;
+				if (unexpected !== undefined && options.settleMs !== undefined && options.onUnexpected) {
+					const { onUnexpected } = options;
+					clearTimeout(settleTimer);
+					settleTimer = setTimeout(
+						() => settle(() => reject(onUnexpected(this.#rx))),
+						options.settleMs
+					);
+				}
+			};
+
+			this.#waiter = { check, fail: (error) => settle(() => reject(error)) };
+			if (this.#closed) this.#waiter.fail(this.#closedError());
+			else check();
+		});
+	}
+
+	/* ------------------------------------------------------------- plumbing */
+
+	#onData(chunk: Uint8Array): void {
+		const text = this.#decoder.decode(chunk, { stream: true });
+		if (!text) return;
+		this.#note('rx', text.trim());
+		this.#rx += text;
+		if (this.#rx.length > MAX_RX_CHARS) this.#rx = this.#rx.slice(-MAX_RX_CHARS);
+		this.#waiter?.check();
+	}
+
+	#onClosed(error?: Error): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#note('note', error ? `connection lost: ${error.message}` : 'connection closed');
+		this.#waiter?.fail(this.#closedError());
+		this.onClose?.(error);
+	}
+
+	#closedError(): PrinterError {
+		return new PrinterError('closed', 'The printer is no longer connected.');
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) throw this.#closedError();
+	}
+
+	/** Drop anything left over from an earlier request before sending the next one. */
+	#discardStale(): void {
+		const stale = this.#rx.trim();
+		if (stale) this.#note('note', `ignored late data: ${clip(stale)}`);
+		this.#rx = '';
+	}
+
+	#note(dir: WireLogEntry['dir'], text: string): void {
+		this.#log?.({ at: Date.now(), dir, text });
+	}
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function seconds(ms: number): string {
+	return `${Math.round(ms / 100) / 10} s`;
+}
+
+function clip(text: string, max = 160): string {
+	const flat = text.trim();
+	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
