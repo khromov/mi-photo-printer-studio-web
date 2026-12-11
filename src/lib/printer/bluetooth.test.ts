@@ -9,6 +9,7 @@ import { BLUETOOTH, JOB } from './config';
 import { isPrinterError } from './errors';
 import { CHANNEL, ENCRYPTION, encodeFrame, parseFrames } from './hannto';
 import { PrinterClient } from './protocol';
+import type { Transport } from './transport';
 import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import type { WireLogEntry } from './types';
 
@@ -160,6 +161,29 @@ describe('PrinterClient over Bluetooth', () => {
 			}
 		});
 		await expect(result).rejects.toMatchObject({ code: 'job-failed', message: expect.stringMatching(/while printing/) });
+	});
+
+	it('fails the job with an error report that arrives in the same read as a job_info reply', async () => {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, jobStates: ['printing'] });
+		let prefix: Uint8Array | null = null;
+		// Glue the error frame in front of the next chunk the printer sends: one read, two frames.
+		const joined: Transport = {
+			send: (data) => printer.send(data),
+			close: () => printer.close(),
+			start: (onData, onClose) =>
+				printer.start((chunk) => {
+					const head = prefix;
+					prefix = null;
+					onData(head ? Uint8Array.from([...head, ...chunk]) : chunk);
+				}, onClose)
+		};
+		const client = new PrinterClient(joined, { wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC), timing: FAST, firstId: 1 });
+		const result = client.print(jpeg(3000), (progress) => {
+			if (progress.phase === 'printing' && !prefix) {
+				prefix = printer.bluetoothFrame('{"method":"event.rpt_err","params":{"code":-7104,"message":"jam"}}');
+			}
+		});
+		await expect(result).rejects.toMatchObject({ code: 'job-failed', message: expect.stringMatching(/-7104|while printing/) });
 	});
 
 	it('times out on silence', async () => {

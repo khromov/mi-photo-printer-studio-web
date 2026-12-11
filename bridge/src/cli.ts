@@ -4,7 +4,7 @@
  *   npx pocket-print-bridge@latest [--port 47320] [--allow-origin https://example.org]...
  */
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
-import { nativePlatform } from './platform';
+import { helpersStopped, nativePlatform } from './platform';
 import { createBridge } from './server';
 import { VERSION } from './version';
 
@@ -78,7 +78,12 @@ console.log(`${BRIDGE.name} ${VERSION} is running on ws://${BRIDGE.host}:${port}
 console.log('Open Pocket Print and press "Connect over Bluetooth". Press Ctrl+C to stop.');
 
 const stop = () => {
-	void bridge.close().then(() => process.exit(0));
+	// Let a helper that was just told to close finish (it closes the printer's connection);
+	// whatever is still running after that is killed on exit.
+	void bridge
+		.close()
+		.then(() => helpersStopped(3000))
+		.then(() => process.exit(0));
 };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

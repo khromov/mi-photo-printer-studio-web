@@ -85,6 +85,9 @@ export class WebSocketPeer {
 		);
 		socket.on('data', (chunk: Buffer) => this.#receive(chunk));
 		socket.on('close', () => this.#finish(1006, ''));
+		// Server sockets allow half-open: a client that went away with only a FIN would
+		// otherwise keep its session (and the printer) forever.
+		socket.on('end', () => socket.destroy());
 		socket.on('error', () => this.#finish(1006, ''));
 		if (head.length > 0) queueMicrotask(() => this.#receive(head));
 	}

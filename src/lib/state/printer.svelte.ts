@@ -191,10 +191,12 @@ export class Printer {
 		const platform = nav.userAgentData?.platform ?? navigator.platform ?? '';
 		// The bridge is a desktop program: phones and tablets never fall back to it. iPadOS
 		// Safari says "Macintosh" by default; a touch screen gives it away.
+		// Android tablets (and "desktop site" mode) report mobile: false, so check the rest too.
 		const mobile =
-			nav.userAgentData?.mobile ??
-			(/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-				(/mac/i.test(platform) && navigator.maxTouchPoints > 1));
+			nav.userAgentData?.mobile === true ||
+			/android/i.test(platform) ||
+			/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+			(/mac/i.test(platform) && navigator.maxTouchPoints > 1);
 		this.isMac = /mac/i.test(platform) && !mobile;
 		this.bridgeSupported = typeof WebSocket !== 'undefined' && !mobile;
 		this.bluetoothMac ||= loadMac();

@@ -16,6 +16,7 @@
  * Exit code 0 only if a valid, decrypted status reply with the request's id came back.
  */
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
 	FrameReader,
@@ -62,7 +63,9 @@ function selfTest(): void {
 async function live(bridge: string, mac: string, channel: number): Promise<boolean> {
 	const key = deriveLegacyKey(mac);
 	const frame = buildLegacyJsonFrame(REQUEST, key, 1);
+	if (!existsSync(bridge)) fail(`no helper at ${bridge}: run npm run bridge:build first (on a Mac), or pass --helper <path>`);
 	const child = spawn(bridge, ['connect', mac, String(channel)], { stdio: ['pipe', 'pipe', 'pipe'] });
+	child.on('error', (error) => fail(`could not start the helper: ${error.message}`));
 	const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
 
 	// Log the bridge's status lines; wait for it to open RFCOMM channel 1.
@@ -158,6 +161,7 @@ async function live(bridge: string, mac: string, channel: number): Promise<boole
 	return ok;
 }
 
+if (process.argv.includes('--bridge')) fail('--bridge is gone: the bridge\'s own helper is used; --helper <path> picks another');
 const mac = normalizeMac(arg('mac') ?? '');
 if (!mac) fail('pass --mac with the printer\'s Bluetooth address, e.g. --mac AA:BB:CC:DD:EE:FF');
 selfTest();

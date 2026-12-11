@@ -1,6 +1,6 @@
 /** The minimal WebSocket server against Node's built-in (standards-compliant) client. */
 import { createServer, type Server } from 'node:http';
-import type { Socket } from 'node:net';
+import { connect, type Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CLOSE, WebSocketPeer, acceptKey, rejectUpgrade, upgradeKey } from './websocket';
 
@@ -100,6 +100,34 @@ describe('WebSocket server', () => {
 		await opened;
 		ws.send(new Uint8Array(1001));
 		expect((await closed).code).toBe(CLOSE.tooBig);
+	});
+
+	it('closes with 1009 after too many fragments, even empty ones', async () => {
+		const port = await echoServer();
+		const socket = connect(port, '127.0.0.1');
+		sockets.add(socket);
+		let reply = Buffer.alloc(0);
+		socket.on('data', (chunk) => (reply = Buffer.concat([reply, chunk])));
+		socket.write(
+			'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+		);
+		// A text frame that is not final, then empty continuations: 6 bytes each, masked.
+		const empty = (opcode: number) => Buffer.from([opcode, 0x80, 1, 2, 3, 4]);
+		socket.write(Buffer.concat([empty(0x1), ...Array.from({ length: 1100 }, () => empty(0x0))]));
+		const closeFrame = await new Promise<Buffer>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error('no close frame')), 2000);
+			const check = () => {
+				const at = reply.indexOf('\r\n\r\n');
+				const frames = at >= 0 ? reply.subarray(at + 4) : Buffer.alloc(0);
+				if (frames.length >= 4 && (frames[0] & 0x0f) === 0x8) {
+					clearTimeout(timer);
+					resolve(frames);
+				} else socket.once('data', check);
+			};
+			check();
+		});
+		expect(closeFrame.readUInt16BE(2)).toBe(CLOSE.tooBig);
 	});
 
 	it('refuses requests that are not WebSocket upgrades', () => {

@@ -19,6 +19,7 @@ import {
 	panBy,
 	pannableAxes,
 	photoPixels,
+	renderPrint,
 	safeAreaRect,
 	turnedSize,
 	type Framing
@@ -133,6 +134,24 @@ describe('framing', () => {
 		});
 		// Fill: everything.
 		expect(photoPixels(computePlacement(photo, framing(), SDK), SDK)).toEqual({ x: 0, y: 0, width: SDK.width, height: SDK.height });
+	});
+
+	it('renderPrint reads and writes back only the photo when colour is adjusted', () => {
+		const reads: number[][] = [];
+		const noop = () => {};
+		const ctx = {
+			save: noop, restore: noop, setTransform: noop, fillRect: noop, beginPath: noop, rect: noop,
+			clip: noop, translate: noop, rotate: noop, drawImage: noop, putImageData: noop,
+			getImageData: (x: number, y: number, w: number, h: number) => {
+				reads.push([x, y, w, h]);
+				return { data: new Uint8ClampedArray(w * h * 4) };
+			}
+		} as unknown as CanvasRenderingContext2D;
+		const image = { bitmap: {} as ImageBitmap, width: 3024, height: 4032, originalWidth: 3024, originalHeight: 4032 };
+		renderPrint(ctx, image, framing({ mode: 'fit' }), { ...COLOUR.defaults, warmth: 0.5 });
+		const area = photoPixels(computePlacement(image, framing({ mode: 'fit' })));
+		expect(reads).toEqual([[area!.x, area!.y, area!.width, area!.height]]);
+		expect(area!.y).toBeGreaterThan(0); // the paper bands are left alone
 	});
 
 	it('inset covers the safe area only, like the official collage inset', () => {

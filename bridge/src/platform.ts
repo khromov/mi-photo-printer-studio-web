@@ -120,6 +120,18 @@ function run(command: Command, args: string[]): ChildProcessWithoutNullStreams {
 	return child;
 }
 
+/** Resolves once no helper is running, or after `timeoutMs`: give a closing one time to finish. */
+export function helpersStopped(timeoutMs: number): Promise<void> {
+	return new Promise((resolve) => {
+		const deadline = Date.now() + timeoutMs;
+		const check = () => {
+			if (running.size === 0 || Date.now() >= deadline) resolve();
+			else setTimeout(check, 50);
+		};
+		check();
+	});
+}
+
 function missingHelper(error: NodeJS.ErrnoException, command: Command): BridgeError {
 	return new BridgeError(
 		error.code === 'ENOENT'

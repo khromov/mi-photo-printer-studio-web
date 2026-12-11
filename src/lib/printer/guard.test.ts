@@ -123,7 +123,13 @@ describe('transport denylist', () => {
 			'{"method":"mixed_status","params":{},"params":{"x":1},"id":3}',
 			'{"method":"mixed_\\u0073tatus","params":{},"id":4}',
 			'{"method": "mixed_status","params":{},"id":5}',
-			'{"method":"mixed_status","params":{},"id":6} '
+			'{"method":"mixed_status","params":{},"id":6} ',
+			// Canonical, but read differently by a C parser: case-insensitive keys, cut at NUL.
+			'{"method":"print_job","params":{"JOB_TYPE":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":7}',
+			'{"method":"print_job","params":{"Job_Type":100,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":8}',
+			'{"method":"print_job","params":{"job_type\\u0000":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":9}',
+			'{"method":"re\\u0000boot","params":{},"id":10}',
+			'{"method":"mixed_status","params":{"x":"\u00e9"},"id":11}'
 		]) {
 			expect(() => assertSafeFrame(text(`cmd json\n${json}`)), json).toThrowError(forbidden);
 		}

@@ -4,7 +4,7 @@
  */
 import { request } from 'node:http';
 import { connect } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
 import {
 	CHANNEL,
@@ -201,6 +201,72 @@ describe('a session', () => {
 		for (let i = 0; i < 5; i++) expect((await client.next('printers')).printers).toHaveLength(1);
 		expect(listings).toBe(1);
 		client.ws.close();
+	});
+
+	it('does not open a printer for a page that left while the paired list was read', async () => {
+		const platform = fakePlatform();
+		const list = platform.listPaired;
+		platform.listPaired = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return list();
+		};
+		const { port } = await start(platform);
+		const client = openClient(port);
+		await client.next('hello');
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		client.ws.close();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(platform.opens).toEqual([]);
+	});
+
+	it('closes a link that opened after its page left, and only then frees the printer', async () => {
+		const platform = fakePlatform();
+		const open = platform.open;
+		let opening = false;
+		platform.open = async (...args) => {
+			opening = true;
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			return open(...args);
+		};
+		const { port } = await start(platform);
+		const first = openClient(port);
+		first.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await vi.waitFor(() => expect(opening).toBe(true));
+		first.ws.close();
+		await first.closed;
+
+		// The first open is still in flight: the printer is not free yet.
+		const second = openClient(port);
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect((await second.next('error')).message).toMatch(/already in use/);
+		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true));
+
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await second.next('opened')).toMatchObject({ address: TEST_BLUETOOTH_MAC });
+		second.ws.close();
+	});
+
+	it('frees the printer when a page goes away with only a TCP FIN, no close frame', async () => {
+		const { port } = await start();
+		const socket = connect(port, '127.0.0.1');
+		let text = '';
+		socket.on('data', (chunk) => (text += chunk.toString('latin1')));
+		socket.write(`GET ${BRIDGE.path} HTTP/1.1\r\n${upgradeHeaders(port, 'http://localhost:5173')}`);
+		const payload = Buffer.from(JSON.stringify({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 }));
+		const mask = Buffer.from([9, 8, 7, 6]);
+		const masked = Buffer.from(payload.map((byte, i) => byte ^ mask[i & 3]));
+		socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+		await vi.waitFor(() => expect(text).toContain('"type":"opened"'));
+		socket.end();
+
+		const next = openClient(port);
+		await vi.waitFor(async () => {
+			next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+			await next.next('opened', 200);
+		});
+		next.ws.close();
+		socket.destroy();
 	});
 
 	it('refuses USB text and anything sent before a printer is open', async () => {

@@ -188,13 +188,15 @@ opens it, but the link closes before the printer answers `mixed_status`. Channel
 **What the app does** (`connectBluetooth` in `printer.svelte.ts`), behind one
 "Connect over Bluetooth" button:
 
-1. Not macOS, Web Serial available: try the printer's serial port directly, with the address
-   from the field (pre-filled from USB `device_info` or an earlier bridge connection, then
-   remembered). A port the site was already allowed is reused without the chooser. Success is a
-   `mixed_status` reply; a port that does not open, a 5 s silence or an undecryptable reply
-   counts as failure. Closing the chooser just stops.
+1. Not macOS, Web Serial available, an address in the field (pre-filled from USB
+   `device_info` or an earlier bridge connection, then remembered): try the printer's serial
+   port directly. A port the site was already allowed is reused without the chooser. Success
+   is a `mixed_status` reply; a port that does not open, a 5 s silence or an undecryptable
+   reply counts as failure, and so does closing the chooser without a port (the printer may
+   not have been listed). On a phone, an empty field asks for the address and closing the
+   chooser just stops: there is no bridge to fall back to.
 2. Otherwise, or after that failure: the **Pocket Print bridge** on this computer (below). It
-   reports the paired printers with their addresses, so on macOS nothing is typed.
+   reports the paired printers with their addresses, so nothing needs typing.
 3. Only if the bridge was needed and is not running, the panel explains how to start it.
 
 **The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge@latest`, or
@@ -209,7 +211,8 @@ through the same `assertSafeLegacyFrames` floor the app uses, bundled from `guar
 protocol between them is in [`bridge-protocol.ts`](src/lib/printer/bridge-protocol.ts), the
 app's side in [`local-bridge.ts`](src/lib/printer/local-bridge.ts). On the published site,
 Chrome asks once before a page may reach `127.0.0.1` (Local Network Access); that prompt only
-appears when the bridge is actually needed.
+appears when the app turns to the bridge (step 2), and the app waits up to 30 s for it to be
+answered.
 
 **Wire** ([`hannto.ts`](src/lib/printer/hannto.ts), [`bluetooth.ts`](src/lib/printer/bluetooth.ts)):
 

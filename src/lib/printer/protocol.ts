@@ -863,6 +863,8 @@ export class PrinterClient {
 			const check = () => {
 				const result = scan(this.#rx);
 				if (result.done) {
+					// An error report that came in just ahead of the reply, in the same read.
+					this.#keepJobError(this.#rx.slice(0, result.end));
 					this.#rx = this.#rx.slice(result.end);
 					settle(() => resolve(result.value));
 					return;
@@ -925,12 +927,16 @@ export class PrinterClient {
 	#discardStale(): void {
 		const stale = this.#rx.trim();
 		if (stale) {
-			// Mid-job, an error report between two job_info polls is the job's, not stale.
-			if (this.#wire.errorEvents && this.#activeJobId !== null) this.#jobError ??= findErrorEvent(stale);
+			this.#keepJobError(stale);
 			this.#note('note', `ignored late data: ${clip(stale)}`);
 		}
 		this.#rx = '';
 		this.#unreadable = null;
+	}
+
+	/** Mid-job, an error report outside a request's own reply is the job's: keep the first. */
+	#keepJobError(text: string): void {
+		if (this.#wire.errorEvents && this.#activeJobId !== null) this.#jobError ??= findErrorEvent(text);
 	}
 
 	#note(dir: WireLogEntry['dir'], text: string): void {
