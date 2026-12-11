@@ -101,8 +101,9 @@
 	{#if !printer.supported}
 		<p class="problem">
 			{#if printer.secureContext}
-				This browser cannot reach the printer. Open the page in Chrome or Edge on a desktop computer
-				to connect it. You can still load a photo and check the crop here.
+				This browser cannot reach the printer. The app works in Chrome, Edge or Firefox on a desktop
+				computer and in Chrome on Android. It does not work on iPhone or iPad, because of limitations
+				Apple places on browsers there. You can still load a photo and check the crop here.
 			{:else}
 				USB and Bluetooth only work on a secure page. Open this app over https:// or on
 				http://localhost.

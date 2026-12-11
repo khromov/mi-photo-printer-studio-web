@@ -34,7 +34,7 @@
 	const blocker = $derived.by(() => {
 		if (printer.jobActive) return null;
 		if (!editor.image) return 'Pick a photo first.';
-		if (!printer.supported) return 'Printing needs Chrome or Edge on a desktop computer.';
+		if (!printer.supported) return 'Printing needs Chrome, Edge or Firefox on a desktop computer, or Chrome on Android.';
 		if (!printer.connected) return 'Connect the printer to print.';
 		if (!printer.ready) {
 			const status = printer.status;
