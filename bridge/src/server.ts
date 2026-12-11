@@ -65,15 +65,25 @@ export function createBridge(options: BridgeOptions): Bridge {
 	/** The session holding the printer, if any. */
 	let owner: object | null = null;
 	const peers = new Set<WebSocketPeer>();
-	/** Upgraded sockets leave the HTTP server's bookkeeping; close() needs them. */
+	/** Upgrade sockets, refused or accepted, leave the HTTP server's bookkeeping; close() needs them. */
 	const sockets = new Set<Duplex>();
 
-	async function photoPrinters(): Promise<PairedPrinter[]> {
-		const devices = await platform.listPaired();
-		return devices.flatMap((device) => {
-			const address = normalizeMac(device.address);
-			return address && isPhotoPrinterName(device.name) ? [{ name: device.name, address }] : [];
-		});
+	/** One listing at a time, shared by every request that arrives while it runs. */
+	let listing: Promise<PairedPrinter[]> | null = null;
+
+	function photoPrinters(): Promise<PairedPrinter[]> {
+		listing ??= platform
+			.listPaired()
+			.then((devices) =>
+				devices.flatMap((device) => {
+					const address = normalizeMac(device.address);
+					return address && isPhotoPrinterName(device.name) ? [{ name: device.name, address }] : [];
+				})
+			)
+			.finally(() => {
+				listing = null;
+			});
+		return listing;
 	}
 
 	const server = createServer((request, response) => {
@@ -82,9 +92,15 @@ export function createBridge(options: BridgeOptions): Bridge {
 	});
 
 	server.on('upgrade', (request, socket, head) => {
+		// Node drops its own error listener before 'upgrade': without one, a client that resets
+		// the connection while it is being refused would crash the bridge.
+		socket.on('error', () => socket.destroy());
+		sockets.add(socket);
+		socket.on('close', () => sockets.delete(socket));
 		const host = String(request.headers.host ?? '');
 		const origin = request.headers.origin;
-		if (new URL(request.url ?? '/', 'http://x').pathname !== BRIDGE.path) {
+		// Compared as text: any page can send a request target that URL parsing throws on.
+		if ((request.url ?? '').split('?')[0] !== BRIDGE.path) {
 			return rejectUpgrade(socket, 404, 'Not found');
 		}
 		if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
@@ -100,8 +116,6 @@ export function createBridge(options: BridgeOptions): Bridge {
 
 		const peer = new WebSocketPeer(socket, key, head, { maxMessageBytes: BRIDGE.maxMessageBytes });
 		peers.add(peer);
-		sockets.add(socket);
-		socket.on('close', () => sockets.delete(socket));
 		session(peer, origin ?? '');
 	});
 
@@ -140,6 +154,7 @@ export function createBridge(options: BridgeOptions): Bridge {
 			opening = true;
 			try {
 				const printers = await photoPrinters();
+				if (ended) return;
 				if (!printers.some((printer) => printer.address === wanted)) {
 					throw new BridgeError('That is not a photo printer paired with this computer.');
 				}
@@ -168,17 +183,23 @@ export function createBridge(options: BridgeOptions): Bridge {
 				send({ type: 'error', message: message(error) });
 			} finally {
 				opening = false;
+				// The page went away meanwhile: only now is the printer free for another one.
+				if (ended && !link) release();
 			}
 		}
 
 		peer.start({
 			text(text) {
-				let request: Record<string, unknown>;
+				let parsed: unknown;
 				try {
-					request = JSON.parse(text) as Record<string, unknown>;
+					parsed = JSON.parse(text);
 				} catch {
 					return fatal('Not JSON.', CLOSE.invalidData);
 				}
+				if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+					return fatal('Not a request.', CLOSE.invalidData);
+				}
+				const request = parsed as Record<string, unknown>;
 				if (request.type === 'list') {
 					photoPrinters().then(
 						(printers) => send({ type: 'printers', printers }),
@@ -213,7 +234,8 @@ export function createBridge(options: BridgeOptions): Bridge {
 				peers.delete(peer);
 				link?.close();
 				link = null;
-				release();
+				// While opening, open() releases the printer once the helper is settled.
+				if (!opening) release();
 			}
 		});
 		send({ type: 'hello', bridge: BRIDGE.name, version, platform: platform.name });
@@ -230,14 +252,18 @@ export function createBridge(options: BridgeOptions): Bridge {
 					resolve(port);
 				});
 			}),
-		close: () =>
-			new Promise((resolve) => {
-				for (const peer of peers) peer.close(CLOSE.goingAway, 'bridge stopping');
-				server.close(() => resolve());
-				setTimeout(() => {
-					server.closeAllConnections();
-					for (const socket of sockets) socket.destroy();
-				}, 500).unref();
-			})
+		close: async () => {
+			for (const peer of peers) peer.close(CLOSE.goingAway, 'bridge stopping');
+			// Upgraded sockets do not hold up server.close(): wait for them too, so the close
+			// frames go out and every session has closed its printer link before this resolves.
+			const open = [...sockets].map((socket) => new Promise<void>((resolve) => socket.once('close', () => resolve())));
+			const force = setTimeout(() => {
+				server.closeAllConnections();
+				for (const socket of sockets) socket.destroy();
+			}, 500);
+			force.unref();
+			await Promise.all([new Promise<void>((resolve) => server.close(() => resolve())), ...open]);
+			clearTimeout(force);
+		}
 	};
 }

@@ -102,8 +102,22 @@ export function describeHelperError(line: string): string {
 	}
 }
 
+/** Helpers still running. They end when their stdin closes; this also covers one that is stuck. */
+const running = new Set<ChildProcessWithoutNullStreams>();
+let killOnExit = false;
+
 function run(command: Command, args: string[]): ChildProcessWithoutNullStreams {
-	return spawn(command.file, [...command.args, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+	const child = spawn(command.file, [...command.args, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+	running.add(child);
+	child.on('close', () => running.delete(child));
+	child.on('error', () => running.delete(child));
+	if (!killOnExit) {
+		killOnExit = true;
+		process.on('exit', () => {
+			for (const helper of running) helper.kill();
+		});
+	}
+	return child;
 }
 
 function missingHelper(error: NodeJS.ErrnoException, command: Command): BridgeError {

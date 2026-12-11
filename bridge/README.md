@@ -45,6 +45,8 @@ The Linux and Windows helpers have not been tried on hardware yet. Problems:
 --verbose             log every connection and refusal
 ```
 
+The published app only looks for the bridge on port 47320; `--port` is for development and tests.
+
 ## Developing
 
 From the repository root (Vite there does the bundling):

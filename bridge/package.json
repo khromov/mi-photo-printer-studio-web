@@ -1,6 +1,6 @@
 {
 	"name": "pocket-print-bridge",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"description": "Local Bluetooth bridge for Pocket Print for Xiaomi: lets the web app reach a Xiaomi Portable Photo Printer 1S over Classic Bluetooth.",
 	"type": "module",
 	"bin": {

@@ -15,7 +15,8 @@ Pair the printer with this computer first, then keep this running and press
 "Connect over Bluetooth" in the app.
 
 Options:
-  --port <n>            port on 127.0.0.1 (default ${BRIDGE.defaultPort})
+  --port <n>            port on 127.0.0.1 (default ${BRIDGE.defaultPort}, the only one the
+                        published app looks on; another port is for development)
   --allow-origin <url>  also accept pages from this origin (repeatable)
   --verbose             log every connection and refusal
   --help, --version

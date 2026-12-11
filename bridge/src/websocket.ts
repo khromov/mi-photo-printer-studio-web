@@ -12,6 +12,9 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const OP = { continuation: 0x0, text: 0x1, binary: 0x2, close: 0x8, ping: 0x9, pong: 0xa } as const;
 
+/** Fragments per message: empty continuation frames count against no byte limit. */
+const MAX_FRAGMENTS = 1024;
+
 export const CLOSE = {
 	normal: 1000,
 	goingAway: 1001,
@@ -49,6 +52,8 @@ export function rejectUpgrade(socket: Duplex, status: number, reason: string): v
 		`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Type: text/plain\r\n` +
 			`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
 	);
+	// A client that never closes its side would keep the socket (half) open for good.
+	setTimeout(() => socket.destroy(), 2000).unref();
 }
 
 export interface PeerHandlers {
@@ -213,7 +218,9 @@ export class WebSocketPeer {
 			case OP.continuation: {
 				if (this.#fragments.length === 0) return this.#fail(CLOSE.protocolError, 'Unexpected continuation');
 				this.#fragmentBytes += payload.length;
-				if (this.#fragmentBytes > this.#maxMessageBytes) return this.#fail(CLOSE.tooBig, 'Message too big');
+				if (this.#fragmentBytes > this.#maxMessageBytes || this.#fragments.length >= MAX_FRAGMENTS) {
+					return this.#fail(CLOSE.tooBig, 'Message too big');
+				}
 				this.#fragments.push(payload);
 				if (!fin) return;
 				const message = Buffer.concat(this.#fragments);

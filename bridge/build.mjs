@@ -3,7 +3,7 @@
 // pocket-print-rfcomm binary. Uses Vite from the repository root, so run it from a checkout
 // with the root dependencies installed: `npm run bridge:build` (or `npm run build` in bridge/).
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +58,9 @@ if (process.platform === 'darwin') {
 	execFileSync('codesign', ['--verify', '--strict', binary], { stdio: 'inherit' });
 	rmSync(work, { recursive: true, force: true });
 	console.log('built dist/cli.js, dist/pocket-print-rfcomm (universal), helper scripts');
-} else if (!existsSync(join(dist, 'pocket-print-rfcomm'))) {
+} else if (process.env.npm_lifecycle_event === 'prepack') {
+	// dist/ was just emptied, so a package packed here would ship without the macOS helper.
+	throw new Error('pack and publish the bridge on a Mac: the macOS helper binary can only be built there');
+} else {
 	console.warn('built dist/cli.js and helper scripts; the macOS binary must be built on a Mac before publishing');
 }
