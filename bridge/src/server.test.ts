@@ -181,6 +181,21 @@ describe('a session', () => {
 		client.ws.close();
 	});
 
+	it('waits for one drain at a time when the helper falls behind', async () => {
+		const { port, platform } = await start();
+		const client = openClient(port);
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await client.next('opened');
+		platform.backpressure = true;
+		for (let i = 0; i < 15; i++) client.ws.send(STATUS_FRAME);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(platform.drainListeners).toBe(1);
+		platform.backpressure = false;
+		platform.drain();
+		await client.binary(15);
+		client.ws.close();
+	});
+
 	it('tells the page when the Bluetooth link drops', async () => {
 		const { port, platform } = await start();
 		const client = openClient(port);

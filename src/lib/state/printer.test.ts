@@ -133,7 +133,18 @@ describe('Connect over Bluetooth', () => {
 		await current.connectBluetooth();
 		expect(bridge.connect).not.toHaveBeenCalled();
 		expect(current.bridgeHelp).toBe(false);
-		expect(current.message).toMatch(/Could not open the port/);
+		expect(current.message).toMatch(/Could not open the port.*picked the printer in the list/);
+	});
+
+	it('forgets a port that did not work, so a wrong pick does not stick', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		const wrongDevice = { getInfo: () => ({}), forget: vi.fn(async () => {}) };
+		serial.granted = wrongDevice;
+		serial.open.mockRejectedValue(new PrinterError('transport', 'Could not open the port. Nothing was sent.'));
+		await current.connectBluetooth();
+		expect(serial.request).not.toHaveBeenCalled();
+		expect(wrongDevice.forget).toHaveBeenCalledTimes(1);
 	});
 
 	it('on macOS goes straight to the bridge: no chooser, no address needed', async () => {

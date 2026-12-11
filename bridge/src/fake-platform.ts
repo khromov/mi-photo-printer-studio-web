@@ -11,6 +11,11 @@ export interface FakePlatform extends Platform {
 	opens: Array<{ address: string; channel: number }>;
 	/** Make the next open() fail like a sleeping printer. */
 	failNextOpen: string | null;
+	/** Make link.write report a full buffer until drain() is called. */
+	backpressure: boolean;
+	/** How many drain listeners are waiting. */
+	drainListeners: number;
+	drain(): void;
 }
 
 export const FAKE_DEVICES: PairedDevice[] = [
@@ -20,11 +25,19 @@ export const FAKE_DEVICES: PairedDevice[] = [
 ];
 
 export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatform {
+	const drainCallbacks: Array<() => void> = [];
 	const platform: FakePlatform = {
 		name: 'fake',
 		printer: null,
 		opens: [],
 		failNextOpen: null,
+		backpressure: false,
+		drainListeners: 0,
+		drain: () => {
+			const waiting = drainCallbacks.splice(0);
+			platform.drainListeners = 0;
+			waiting.forEach((callback) => callback());
+		},
 		listPaired: async () => FAKE_DEVICES.map((device) => ({ ...device })),
 		open: async (address, channel, events): Promise<Link> => {
 			platform.opens.push({ address, channel });
@@ -45,9 +58,12 @@ export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatf
 			return {
 				write: (bytes) => {
 					void printer.send(bytes.slice() as Uint8Array<ArrayBuffer>);
-					return true;
+					return !platform.backpressure;
 				},
-				onDrain: (callback) => callback(),
+				onDrain: (callback) => {
+					drainCallbacks.push(callback);
+					platform.drainListeners = drainCallbacks.length;
+				},
 				close: () => {
 					closing = true;
 					void printer.close();

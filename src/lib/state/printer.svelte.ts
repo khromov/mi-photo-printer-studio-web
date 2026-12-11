@@ -292,7 +292,12 @@ export class Printer {
 				saveMac(mac);
 				return;
 			} catch (error) {
-				directFailure = describeConnectFailure(error, 'bluetooth');
+				// The browser cannot tell us which device a port belongs to, so the port may be
+				// the wrong one (another paired device). Forget it: the next try shows the list.
+				void port.forget?.().catch(() => {});
+				directFailure =
+					`${describeConnectFailure(error, 'bluetooth')} ` +
+					'Check that you picked the printer in the list (its Bluetooth name).';
 				this.#record({
 					at: Date.now(),
 					dir: 'note',

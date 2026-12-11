@@ -32,6 +32,8 @@ export interface SerialPortLike extends EventTarget {
 	open(options: { baudRate: number; bufferSize?: number }): Promise<void>;
 	close(): Promise<void>;
 	getInfo(): SerialPortInfoLike;
+	/** Revoke this site's permission for the port (Chrome 103+), so the chooser shows again. */
+	forget?(): Promise<void>;
 }
 
 interface SerialLike extends EventTarget {

@@ -111,6 +111,8 @@ export function createBridge(options: BridgeOptions): Bridge {
 		let key: Uint8Array | null = null;
 		let opening = false;
 		let ended = false;
+		/** Waiting for the helper to take more input; one drain listener at a time. */
+		let draining = false;
 
 		const send = (event: BridgeEvent) => {
 			if (!peer.closed) peer.sendText(JSON.stringify(event));
@@ -197,9 +199,13 @@ export function createBridge(options: BridgeOptions): Bridge {
 					log(`refused frame from ${origin}: ${message(error)}`);
 					return fatal(`Refused by the bridge: ${message(error)}`);
 				}
-				if (!link.write(bytes)) {
+				if (!link.write(bytes) && !draining) {
+					draining = true;
 					peer.pause();
-					link.onDrain(() => peer.resume());
+					link.onDrain(() => {
+						draining = false;
+						peer.resume();
+					});
 				}
 			},
 			close() {
