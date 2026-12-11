@@ -109,6 +109,11 @@ export interface WireFormat {
 	readonly errorEvents: boolean;
 	/** Wire-log prefix for a command: what carries the JSON. */
 	readonly commandLabel: string;
+	/**
+	 * How long one write may take before the connection is given up, if not TIMING.writeMs.
+	 * Bluetooth flow control legitimately holds writes while the printer is busy.
+	 */
+	readonly writeTimeoutMs?: number;
 	/** One JSON command, ready for `Transport.send`. */
 	command(method: string, params: unknown, id: number): Uint8Array<ArrayBuffer>;
 	/**
@@ -623,7 +628,12 @@ export class PrinterClient {
 		if (ack === undefined) {
 			// Nothing acknowledges these writes (Bluetooth): stop at the first error report.
 			if (write.log) this.#note('tx', write.log);
+			const started = Date.now();
 			await this.#write(write.bytes);
+			const waited = Date.now() - started;
+			if (waited >= this.#timing.slowWriteNoteMs) {
+				this.#note('note', `${where} waited ${seconds(waited)} for the printer to take more data`);
+			}
 			this.#throwOnErrorEvent(where);
 			return;
 		}
@@ -780,7 +790,7 @@ export class PrinterClient {
 	}
 
 	async #write(frame: Uint8Array<ArrayBuffer>): Promise<void> {
-		const writeMs = this.#timing.writeMs;
+		const writeMs = this.#wire.writeTimeoutMs ?? this.#timing.writeMs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const sent = this.#transport.send(frame);
 		sent.catch(() => {}); // handled through the race below

@@ -93,7 +93,7 @@ function describe(error: unknown): string {
 function describeConnectFailure(error: unknown, link: Link): string {
 	if (link === 'bluetooth') {
 		if (isPrinterError(error, 'timeout')) {
-			return 'The printer did not answer over Bluetooth. Check that it is switched on and awake (solid white LED) and that no other app or phone is connected to it.';
+			return 'The printer did not answer over Bluetooth. Check that it is switched on and awake and that no other app or phone is connected to it.';
 		}
 		return describe(error);
 	}
@@ -149,6 +149,8 @@ export class Printer {
 	connection = $state<Connection>('disconnected');
 	/** The link in use, or being connected. Null while disconnected. */
 	link = $state<Link | null>(null);
+	/** For Bluetooth: straight through the browser's serial port, or via the local bridge. */
+	bluetoothRoute = $state<'direct' | 'bridge' | null>(null);
 	/**
 	 * The printer's Bluetooth address, as typed (the field binds to it). Remembered after a
 	 * successful Bluetooth connection; filled in from USB `device_info` when still empty.
@@ -288,6 +290,8 @@ export class Printer {
 			try {
 				const transport = await WebSerialTransport.open(port, mac);
 				await this.#attach(transport, bluetoothWireFormat(mac));
+				this.bluetoothRoute = 'direct';
+				this.#record({ at: Date.now(), dir: 'note', text: 'connected over Bluetooth directly (Web Serial)' });
 				this.bluetoothMac = mac;
 				saveMac(mac);
 				return;
@@ -301,7 +305,7 @@ export class Printer {
 				this.#record({
 					at: Date.now(),
 					dir: 'note',
-					text: `direct Bluetooth (Web Serial) did not work: ${directFailure} Trying the bridge.`
+					text: `direct Bluetooth (Web Serial) did not work: ${directFailure}${this.bridgeSupported ? ' Trying the bridge.' : ''}`
 				});
 			}
 		}
@@ -384,6 +388,12 @@ export class Printer {
 	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
 		const transport = await session.open(printer.address);
 		await this.#attach(transport, bluetoothWireFormat(printer.address));
+		this.bluetoothRoute = 'bridge';
+		this.#record({
+			at: Date.now(),
+			dir: 'note',
+			text: `connected over Bluetooth through the bridge ${session.version}`
+		});
 		// From the pairing, so it is right: the direct route can use it next time.
 		this.bluetoothMac = printer.address;
 		saveMac(printer.address);
@@ -552,6 +562,7 @@ export class Printer {
 		this.#client = null;
 		this.#device = null;
 		this.link = null;
+		this.bluetoothRoute = null;
 		this.connection = 'disconnected';
 		this.info = null;
 		this.status = null;

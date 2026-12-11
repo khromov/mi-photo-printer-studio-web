@@ -52,12 +52,24 @@ export function bluetoothWireFormat(
 	const reader = new FrameReader();
 	const decoder = new TextDecoder('utf-8', { fatal: true });
 	let sequence = 0;
+	/** A frame has decrypted on this connection: the key is right. */
+	let decryptedAny = false;
+	/** UTF-8 text that is a JSON object (every reply and event is one), or null. */
+	const asJson = (bytes: Uint8Array): string | null => {
+		try {
+			const text = decoder.decode(bytes);
+			return text.trimStart().startsWith('{') ? text : null;
+		} catch {
+			return null;
+		}
+	};
 
 	return {
 		link: 'bluetooth',
 		job: { ...JOB, channel: BLUETOOTH.printJobChannel },
 		errorEvents: true,
 		commandLabel: 'bt json',
+		writeTimeoutMs: BLUETOOTH.writeTimeoutMs,
 
 		command(method, params, id) {
 			sequence = sequence >= 0xffffffff ? 1 : sequence + 1;
@@ -74,23 +86,28 @@ export function bluetoothWireFormat(
 					continue;
 				}
 				const { frame } = event;
-				let reason: string;
+				let reason = 'not JSON after decryption';
+				let json: string | null = null;
 				try {
-					const json = decoder.decode(decodeLegacyResponse(frame, key));
-					// Every reply and event is a JSON object; anything else did not decrypt.
-					if (json.trimStart().startsWith('{')) {
-						text += json;
-						continue;
-					}
-					reason = 'not JSON after decryption';
+					json = asJson(decodeLegacyResponse(frame, key));
 				} catch (error) {
 					reason = error instanceof Error ? error.message : String(error);
 				}
-				// Almost always a wrong Bluetooth address: the key does not match the printer's.
-				unreadable =
+				// Seen live: mid-print the 1S sends some events in plain text while the frame
+				// still says type 2. A JSON body that is already plain text is taken as is.
+				json ??= asJson(frame.body);
+				if (json !== null) {
+					text += json;
+					decryptedAny = true;
+					continue;
+				}
+				const note =
 					`unreadable frame (channel ${frame.channel}, encryption ${frame.encryption}, ` +
 					`${frame.body.length}-byte body): ${reason}; ${hexPreview(frame.raw)}`;
-				notes.push(unreadable);
+				notes.push(note);
+				// Before anything has decrypted, this almost always means a wrong address (the key
+				// does not match). After that the key is proven, so it is only worth a note.
+				if (!decryptedAny) unreadable = note;
 			}
 			return { text, notes, unreadable };
 		},

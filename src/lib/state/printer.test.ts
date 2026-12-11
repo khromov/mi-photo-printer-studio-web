@@ -134,6 +134,8 @@ describe('Connect over Bluetooth', () => {
 		expect(bridge.connect).not.toHaveBeenCalled();
 		expect(current.bridgeHelp).toBe(false);
 		expect(current.message).toMatch(/Could not open the port.*picked the printer in the list/);
+		const note = current.log.find((entry) => /did not work/.test(entry.text));
+		expect(note?.text).not.toMatch(/bridge/);
 	});
 
 	it('forgets a port that did not work, so a wrong pick does not stick', async () => {

@@ -209,7 +209,13 @@ export const BLUETOOTH = {
 	 * `print_job` `channel` over Classic Bluetooth. The official 1S plugin sends 528 on Android
 	 * (16 on iOS, where the printer connects back); over USB it is 2. Printed fine with 528.
 	 */
-	printJobChannel: 528
+	printJobChannel: 528,
+	/**
+	 * How long one write may wait for the printer before the connection is given up. Over
+	 * Android's Web Serial a 1040 × 1560 photo stalled for over 10 s at about 80 %: the printer
+	 * stops reading for a while mid-transfer. A dropped link is reported by the transport anyway.
+	 */
+	writeTimeoutMs: 45000
 } as const;
 
 /** `print_job` parameters, as verified on hardware. `file_size` is added per job. */
@@ -235,6 +241,8 @@ export const TIMING = {
 	/** After a reply that is not the expected ACK, wait this long for the rest, then stop. */
 	ackSettleMs: 300,
 	pollIntervalMs: 2000,
+	/** Unacknowledged (Bluetooth) image writes slower than this are noted in the wire log. */
+	slowWriteNoteMs: 2000,
 	jobTimeoutMs: 180000,
 	/** How often the UI refreshes `mixed_status` while idle. */
 	statusPollMs: 5000,

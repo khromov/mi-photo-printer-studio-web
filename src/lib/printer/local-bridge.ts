@@ -34,8 +34,11 @@ export interface BridgeSessionOptions {
 	openTimeoutMs?: number;
 }
 
-/** Pause sending while this much is queued in the socket. */
-const HIGH_WATER_BYTES = 256 * 1024;
+/**
+ * Pause sending while this much is queued in the socket, so progress (and stalls) track what
+ * actually reaches the Bluetooth side rather than the browser's buffers.
+ */
+const HIGH_WATER_BYTES = 64 * 1024;
 
 export const BRIDGE_NOT_RUNNING =
 	'The Pocket Print bridge is not running on this computer, or the browser blocked the connection to it.';

@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { bluetoothWireFormat } from './bluetooth';
 import { BLUETOOTH, JOB } from './config';
 import { isPrinterError } from './errors';
-import { CHANNEL, ENCRYPTION, parseFrames } from './hannto';
+import { CHANNEL, ENCRYPTION, encodeFrame, parseFrames } from './hannto';
 import { PrinterClient } from './protocol';
 import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import type { WireLogEntry } from './types';
@@ -102,6 +102,51 @@ describe('PrinterClient over Bluetooth', () => {
 		expect(log.some((entry) => /unreadable frame/.test(entry.text))).toBe(true);
 	});
 
+	it('reads events the printer sends in plain text inside a type-2 frame (seen live mid-print)', async () => {
+		const { printer, client, log } = setup({ replyDelayMs: 20 });
+		const plain = '{"method":"event.job_state","params":{"job_id":10,"job_state":"printing"}}';
+		const pending = client.getStatus();
+		printer.inject(
+			encodeFrame({
+				channel: CHANNEL.json,
+				interactive: 7,
+				encoding: 3,
+				arcMsgSn: 0,
+				msgSn: 0x43,
+				packageTotal: 1,
+				packageNumber: 1,
+				encryption: ENCRYPTION.legacyRc4,
+				split: false,
+				body: new TextEncoder().encode(plain)
+			})
+		);
+		await expect(pending).resolves.toEqual(SAMPLE_STATUS);
+		expect(log.some((entry) => entry.dir === 'rx' && entry.text.includes('event.job_state'))).toBe(true);
+		expect(log.some((entry) => /unreadable/.test(entry.text))).toBe(false);
+	});
+
+	it('once a frame has decrypted, a stray unreadable one is only noted, never fatal', async () => {
+		const { printer, client, log } = setup({ replyDelayMs: 20 });
+		await client.getStatus(); // proves the key
+		const pending = client.getStatus();
+		printer.inject(
+			encodeFrame({
+				channel: CHANNEL.json,
+				interactive: 7,
+				encoding: 3,
+				arcMsgSn: 0,
+				msgSn: 0,
+				packageTotal: 1,
+				packageNumber: 1,
+				encryption: ENCRYPTION.legacyRc4,
+				split: false,
+				body: Uint8Array.from({ length: 40 }, (_, i) => (i * 97 + 13) & 0xff)
+			})
+		);
+		await expect(pending).resolves.toEqual(SAMPLE_STATUS);
+		expect(log.some((entry) => entry.dir === 'note' && /unreadable frame/.test(entry.text))).toBe(true);
+	});
+
 	it('times out on silence', async () => {
 		const { client } = setup({ silentMethods: ['mixed_status'] });
 		await expect(client.getStatus()).rejects.toMatchObject({ code: 'timeout' });
@@ -111,6 +156,55 @@ describe('PrinterClient over Bluetooth', () => {
 		const { printer, client } = setup();
 		await expect(client.writeSetting('cancel_job', null)).rejects.toMatchObject({ code: 'unverified' });
 		expect(printer.frames).toHaveLength(0);
+	});
+});
+
+describe('Bluetooth pacing', () => {
+	/** The fake printer, but writes number `stallFrom` onwards are held for `holdMs` (or forever). */
+	function slowPrinter(stallFrom: number, holdMs: number | null) {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
+		let writes = 0;
+		const send = printer.send.bind(printer);
+		printer.send = async (data) => {
+			writes++;
+			if (writes >= stallFrom) {
+				if (holdMs === null) return new Promise<void>(() => {});
+				await new Promise((resolve) => setTimeout(resolve, holdMs));
+			}
+			return send(data);
+		};
+		return printer;
+	}
+
+	it('gives Bluetooth writes their own, longer timeout than USB', () => {
+		expect(bluetoothWireFormat(TEST_BLUETOOTH_MAC).writeTimeoutMs).toBe(BLUETOOTH.writeTimeoutMs);
+		expect(BLUETOOTH.writeTimeoutMs).toBeGreaterThan(10000);
+	});
+
+	it('uses the wire format timeout for a write the printer never takes', async () => {
+		const printer = slowPrinter(4, null);
+		const client = new PrinterClient(printer, {
+			wire: { ...bluetoothWireFormat(TEST_BLUETOOTH_MAC), writeTimeoutMs: 80 },
+			timing: { ...FAST, writeMs: 60000 },
+			firstId: 1
+		});
+		const error = await client.print(jpeg(20000)).catch((e: unknown) => e);
+		expect(isPrinterError(error, 'timeout')).toBe(true);
+		expect((error as Error).message).toMatch(/did not accept data within 0\.1 s/);
+	});
+
+	it('notes image writes that wait for the printer, and carries on', async () => {
+		// Writes 1 and 2 are mixed_status and print_job; image writes start at 3.
+		const printer = slowPrinter(3, 60);
+		const log: WireLogEntry[] = [];
+		const client = new PrinterClient(printer, {
+			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			timing: { ...FAST, slowWriteNoteMs: 40, ackSettleMs: 5 },
+			firstId: 1,
+			log: (entry) => log.push(entry)
+		});
+		await expect(client.print(jpeg(5000))).resolves.toMatchObject({ jobState: 'finished' });
+		expect(log.some((e) => e.dir === 'note' && /chunk \d+\/\d+ waited 0\.\d s for the printer/.test(e.text))).toBe(true);
 	});
 });
 

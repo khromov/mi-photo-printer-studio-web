@@ -1,4 +1,22 @@
 <script lang="ts">
+	import { formatWireLog } from '../printer/wire-log';
+	let copied = $state<'no' | 'yes' | 'failed'>('no');
+
+	async function copyLog(): Promise<void> {
+		const link =
+			printer.link === 'bluetooth'
+				? `bluetooth (${printer.bluetoothRoute ?? 'connecting'})`
+				: (printer.link ?? 'not connected');
+		const text = formatWireLog(printer.log, { commit: COMMIT, userAgent: navigator.userAgent, link });
+		try {
+			await navigator.clipboard.writeText(text);
+			copied = 'yes';
+		} catch {
+			copied = 'failed';
+		}
+		setTimeout(() => (copied = 'no'), 2500);
+	}
+
 	const REPO_URL = 'https://github.com/khromov/mi-photo-printer-studio-web';
 	const COMMIT = __APP_COMMIT__;
 	/** "2026-12-11 19:40 UTC" */
@@ -220,6 +238,20 @@
 
 		<details>
 			<summary class="eyebrow">Wire log ({printer.log.length})</summary>
+			{#if printer.log.length > 0}
+				<div class="log-actions">
+					<button type="button" class="btn btn-small" onclick={copyLog}>
+						{copied === 'yes' ? 'Copied' : 'Copy log'}
+					</button>
+					<span class="hint">
+						{#if copied === 'failed'}
+							The browser did not allow copying.
+						{:else}
+							Serial numbers and addresses are left out, so it is safe to paste into an issue.
+						{/if}
+					</span>
+				</div>
+			{/if}
 			{#if printer.log.length === 0}
 				<p class="hint">Commands and replies appear here once a printer is connected.</p>
 			{:else}
@@ -244,6 +276,17 @@
 </section>
 
 <style>
+	.log-actions {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		margin: 8px 0;
+	}
+
+	.log-actions .hint {
+		font-size: 12.5px;
+	}
+
 	.version {
 		font-size: 12px;
 		color: var(--ink-soft);

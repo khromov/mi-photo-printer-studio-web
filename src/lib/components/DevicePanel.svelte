@@ -197,7 +197,7 @@
 	{/if}
 
 	<p class="hint">
-		For the Xiaomi Portable Photo Printer 1S. Switch it on (solid white LED), then connect it by
+		For the Xiaomi Portable Photo Printer 1S. Switch it on, then connect it by
 		USB-C or over Bluetooth. Unofficial, not affiliated with Xiaomi.
 		<a href={ISSUES_URL} target="_blank" rel="noopener noreferrer">Having issues? Report them on GitHub.</a>
 	</p>
