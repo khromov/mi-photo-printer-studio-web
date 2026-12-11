@@ -194,6 +194,16 @@ describe('WebUsbTransport', () => {
 		expect(onClose.mock.calls[0][0]).toBeInstanceOf(Error);
 	});
 
+	it('releases the device when the reader fails, so no claim is left behind', async () => {
+		const { device, usb, unplug } = mockDevice();
+		const transport = await WebUsbTransport.open(usb);
+		const onClose = vi.fn();
+		transport.start(() => {}, onClose);
+		unplug(); // transferIn rejects; the device may still be attached
+		await vi.waitFor(() => expect(device.close).toHaveBeenCalledTimes(1));
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
 	it('carries a whole print through the mock device', async () => {
 		const { device, usb, printer } = mockDevice();
 		const client = new PrinterClient(await WebUsbTransport.open(usb), {

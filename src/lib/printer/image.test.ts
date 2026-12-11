@@ -18,6 +18,8 @@ import {
 	normaliseTurns,
 	panBy,
 	pannableAxes,
+	photoPixels,
+	renderPrint,
 	safeAreaRect,
 	turnedSize,
 	type Framing
@@ -112,6 +114,44 @@ describe('framing', () => {
 		expect(p.slackY).toBeCloseTo(104.33, 2);
 		expect(p.y).toBeCloseTo(52.17, 2);
 		expect(p.x).toBe(0);
+	});
+
+	it('colour changes cover the photo only, never the white paper around it', () => {
+		const photo = { width: 3024, height: 4032 };
+		// Fit: 626 x 834.67 at y 52.17; the bands above and below stay paper.
+		expect(photoPixels(computePlacement(photo, framing({ mode: 'fit' }), SMALL), SMALL)).toEqual({
+			x: 0,
+			y: 52,
+			width: 626,
+			height: 835
+		});
+		// Inset: the photo overflows its frame sideways; only the frame is the photo.
+		expect(photoPixels(computePlacement(photo, framing({ mode: 'inset' }), SDK), SDK)).toEqual({
+			x: 20,
+			y: 15,
+			width: 1000,
+			height: 1530
+		});
+		// Fill: everything.
+		expect(photoPixels(computePlacement(photo, framing(), SDK), SDK)).toEqual({ x: 0, y: 0, width: SDK.width, height: SDK.height });
+	});
+
+	it('renderPrint reads and writes back only the photo when colour is adjusted', () => {
+		const reads: number[][] = [];
+		const noop = () => {};
+		const ctx = {
+			save: noop, restore: noop, setTransform: noop, fillRect: noop, beginPath: noop, rect: noop,
+			clip: noop, translate: noop, rotate: noop, drawImage: noop, putImageData: noop,
+			getImageData: (x: number, y: number, w: number, h: number) => {
+				reads.push([x, y, w, h]);
+				return { data: new Uint8ClampedArray(w * h * 4) };
+			}
+		} as unknown as CanvasRenderingContext2D;
+		const image = { bitmap: {} as ImageBitmap, width: 3024, height: 4032, originalWidth: 3024, originalHeight: 4032 };
+		renderPrint(ctx, image, framing({ mode: 'fit' }), { ...COLOUR.defaults, warmth: 0.5 });
+		const area = photoPixels(computePlacement(image, framing({ mode: 'fit' })));
+		expect(reads).toEqual([[area!.x, area!.y, area!.width, area!.height]]);
+		expect(area!.y).toBeGreaterThan(0); // the paper bands are left alone
 	});
 
 	it('inset covers the safe area only, like the official collage inset', () => {

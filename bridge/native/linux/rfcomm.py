@@ -13,6 +13,7 @@
 Standard library only (socket.AF_BLUETOOTH needs CPython built with BlueZ headers, which
 distribution Pythons are). Same contract as the macOS helper.
 """
+import errno
 import json
 import os
 import re
@@ -23,6 +24,8 @@ import threading
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DEVICE = re.compile(r"^Device ([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}) (.*)$")
+# connect() failures that mean the printer did not answer at all (off, asleep, out of range).
+UNREACHABLE = {errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ETIMEDOUT}
 
 
 def status(line):
@@ -30,11 +33,21 @@ def status(line):
     sys.stderr.flush()
 
 
+def write_all(fd, data):
+    # os.write may take only part of the bytes; the rest must not be dropped.
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
 def paired_devices():
     # BlueZ >= 5.65 has `devices Paired`; older versions have `paired-devices`.
     for args in (["bluetoothctl", "devices", "Paired"], ["bluetoothctl", "paired-devices"]):
         try:
             out = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        except FileNotFoundError:
+            status("bluetoothctl was not found: install BlueZ (the bluez package)")
+            sys.exit(69)
         except (OSError, subprocess.TimeoutExpired):
             continue
         devices = []
@@ -60,8 +73,9 @@ def connect(address, channel):
         status("ERROR baseband timeout")
         sys.exit(3)
     except OSError as error:
-        status("ERROR rfcomm %s" % error)
-        sys.exit(4)
+        stage = "baseband" if error.errno in UNREACHABLE else "rfcomm"
+        status("ERROR %s %s" % (stage, error.strerror or error))
+        sys.exit(3 if stage == "baseband" else 4)
     sock.settimeout(None)
     status("READY mtu=0")
 
@@ -89,7 +103,7 @@ def connect(address, channel):
         if not data:
             status("CLOSED")
             os._exit(2)
-        os.write(1, data)
+        write_all(1, data)
 
 
 def main():

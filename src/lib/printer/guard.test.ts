@@ -115,6 +115,27 @@ describe('transport denylist', () => {
 		).toThrowError(forbidden);
 	});
 
+	it('refuses JSON that is not exactly what JSON.stringify makes: duplicate keys, escapes, spacing', () => {
+		for (const json of [
+			// JSON.parse keeps the last key; a printer's parser may read the first.
+			'{"method":"print_job","params":{"job_type":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":1}',
+			'{"method":"reboot","method":"mixed_status","params":{},"id":2}',
+			'{"method":"mixed_status","params":{},"params":{"x":1},"id":3}',
+			'{"method":"mixed_\\u0073tatus","params":{},"id":4}',
+			'{"method": "mixed_status","params":{},"id":5}',
+			'{"method":"mixed_status","params":{},"id":6} ',
+			// Canonical, but read differently by a C parser: case-insensitive keys, cut at NUL.
+			'{"method":"print_job","params":{"JOB_TYPE":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":7}',
+			'{"method":"print_job","params":{"Job_Type":100,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":8}',
+			'{"method":"print_job","params":{"job_type\\u0000":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":9}',
+			'{"method":"re\\u0000boot","params":{},"id":10}',
+			'{"method":"mixed_status","params":{"x":"\u00e9"},"id":11}'
+		]) {
+			expect(() => assertSafeFrame(text(`cmd json\n${json}`)), json).toThrowError(forbidden);
+		}
+		expect(() => assertSafeFrame(text('cmd json\n{"method":"mixed_status","params":{},"id":7}'))).not.toThrow();
+	});
+
 	it('refuses malformed JSON commands', () => {
 		expect(() => assertSafeFrame(text('cmd json\nhelp'))).toThrowError(forbidden);
 		expect(() => assertSafeFrame(text('cmd json\n[1,2]'))).toThrowError(forbidden);
@@ -215,6 +236,12 @@ describe('Bluetooth floor (legacy frames)', () => {
 		for (const plain of ['help', 'bt reset', '[1,2]', '{"params":{},"id":1}', '{"method":"mixed_status"}', '{"method":"a",\n"id":1}']) {
 			expect(() => assertSafeLegacyFrames(frame({ plain }), key), plain).toThrowError(forbidden);
 		}
+	});
+
+	it('refuses a command with a duplicate key, which the printer may read differently', () => {
+		const plain =
+			'{"method":"print_job","params":{"job_type":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":1}';
+		expect(() => assertSafeLegacyFrames(frame({ plain }), key)).toThrowError(forbidden);
 	});
 
 	it('refuses a command encrypted for another printer (it would not decrypt)', () => {

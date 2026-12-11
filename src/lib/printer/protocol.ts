@@ -419,6 +419,8 @@ export class PrinterClient {
 	#closed = false;
 	#printing = false;
 	#activeJobId: number | null = null;
+	/** An id-less error event that arrived between requests while a job was running. */
+	#jobError: PrinterErrorEvent | null = null;
 
 	constructor(transport: Transport, options: PrinterClientOptions = {}) {
 		this.#transport = transport;
@@ -546,6 +548,7 @@ export class PrinterClient {
 		assertJpeg(jpeg);
 		if (this.#printing) throw new PrinterError('busy', 'A print is already in progress.');
 		this.#printing = true;
+		this.#jobError = null;
 		try {
 			// One uninterrupted turn on the wire for check + create + data, so nothing else
 			// (a status refresh, say) can slip in between the idle check and the last chunk.
@@ -556,6 +559,7 @@ export class PrinterClient {
 		} finally {
 			this.#printing = false;
 			this.#activeJobId = null;
+			this.#jobError = null;
 		}
 	}
 
@@ -693,6 +697,14 @@ export class PrinterClient {
 			onProgress({ phase: 'printing', jobId, jobState });
 
 			if (jobState === 'finished') return;
+			if (this.#jobError) {
+				throw new PrinterError(
+					'job-failed',
+					`The printer reported ${describeErrorEvent(this.#jobError)} while printing. ` +
+						'Nothing was cancelled on the printer.',
+					this.#jobError.event
+				);
+			}
 			if (jobState !== null && isFailedJobState(jobState)) {
 				throw new PrinterError('job-failed', `The printer reports the job as "${jobState}".`, jobState);
 			}
@@ -851,6 +863,8 @@ export class PrinterClient {
 			const check = () => {
 				const result = scan(this.#rx);
 				if (result.done) {
+					// An error report that came in just ahead of the reply, in the same read.
+					this.#keepJobError(this.#rx.slice(0, result.end));
 					this.#rx = this.#rx.slice(result.end);
 					settle(() => resolve(result.value));
 					return;
@@ -912,9 +926,17 @@ export class PrinterClient {
 	/** Drop anything left over from an earlier request before sending the next one. */
 	#discardStale(): void {
 		const stale = this.#rx.trim();
-		if (stale) this.#note('note', `ignored late data: ${clip(stale)}`);
+		if (stale) {
+			this.#keepJobError(stale);
+			this.#note('note', `ignored late data: ${clip(stale)}`);
+		}
 		this.#rx = '';
 		this.#unreadable = null;
+	}
+
+	/** Mid-job, an error report outside a request's own reply is the job's: keep the first. */
+	#keepJobError(text: string): void {
+		if (this.#wire.errorEvents && this.#activeJobId !== null) this.#jobError ??= findErrorEvent(text);
 	}
 
 	#note(dir: WireLogEntry['dir'], text: string): void {

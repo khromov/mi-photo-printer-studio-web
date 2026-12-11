@@ -167,16 +167,56 @@ describe('Connect over Bluetooth', () => {
 		expect(current.message).toBeNull();
 	});
 
-	it('asks for the address before trying the serial port', async () => {
+	it('with no address, goes to the bridge, which knows the address from the pairing', async () => {
 		current = printerOn({ address: '' });
+		runningBridge();
+		await current.connectBluetooth();
+		expect(serial.request).not.toHaveBeenCalled();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('with no address and no bridge running, asks for the address and explains the bridge', async () => {
+		current = printerOn({ address: '' });
+		bridgeNotRunning();
+		await current.connectBluetooth();
+		expect(serial.request).not.toHaveBeenCalled();
+		expect(current.connection).toBe('disconnected');
+		expect(current.bridgeHelp).toBe(true);
+		expect(current.message).toMatch(/Bluetooth address to connect directly/);
+	});
+
+	it('on a phone (no bridge possible), asks for the address before trying the serial port', async () => {
+		current = printerOn({ address: '' });
+		current.bridgeSupported = false;
 		await current.connectBluetooth();
 		expect(current.message).toMatch(/Bluetooth address first/);
 		expect(serial.request).not.toHaveBeenCalled();
 		expect(bridge.connect).not.toHaveBeenCalled();
 	});
 
-	it('does nothing more when the user closes the port chooser', async () => {
+	it('when the user closes the port chooser, tries the bridge (the printer may not be listed)', async () => {
 		current = printerOn();
+		serial.request.mockRejectedValue(new DOMException('No port selected by the user.', 'NotFoundError'));
+		runningBridge();
+		await current.connectBluetooth();
+		expect(serial.open).not.toHaveBeenCalled();
+		expect(current.connection).toBe('connected');
+	});
+
+	it('when the user closes the port chooser and no bridge runs, explains the bridge without an error', async () => {
+		current = printerOn();
+		serial.request.mockRejectedValue(new DOMException('No port selected by the user.', 'NotFoundError'));
+		bridgeNotRunning();
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.bridgeHelp).toBe(true);
+		expect(current.message).toBeNull();
+	});
+
+	it('on a phone, does nothing more when the user closes the port chooser', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
 		serial.request.mockRejectedValue(new DOMException('No port selected by the user.', 'NotFoundError'));
 		await current.connectBluetooth();
 		expect(current.connection).toBe('disconnected');

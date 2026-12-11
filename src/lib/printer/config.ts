@@ -123,7 +123,8 @@ export const COLOUR = {
 	/**
 	 * Extra colour-adjust hook, identity. The official app applies no automatic colour
 	 * correction (only optional user filters, all zero by default): pure red printing orange
-	 * is native ZINK behaviour. Runs after the sliders and before ZINK tone.
+	 * is native ZINK behaviour. Runs after the sliders and before ZINK tone, on the photo's
+	 * pixels only (the white paper around it in Fit and Inset stays white).
 	 */
 	hook: null as PixelHook | null
 };

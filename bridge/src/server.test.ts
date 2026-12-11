@@ -3,7 +3,8 @@
  * place of Bluetooth. Uses Node's built-in WebSocket client as the browser.
  */
 import { request } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { connect } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
 import {
 	CHANNEL,
@@ -61,6 +62,27 @@ function rawUpgrade(port: number, headers: Record<string, string>): Promise<numb
 	});
 }
 
+/** Send raw request bytes; resolves with the status line's code (0 if none came back). */
+function rawRequest(port: number, text: string, reset = false): Promise<number> {
+	return new Promise((resolve) => {
+		const socket = connect(port, '127.0.0.1', () => {
+			socket.write(text);
+			if (reset) {
+				socket.resetAndDestroy();
+				resolve(0);
+			}
+		});
+		let reply = '';
+		socket.on('data', (chunk) => (reply += chunk.toString('latin1')));
+		socket.on('error', () => resolve(0));
+		socket.on('close', () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(reply)?.[1] ?? 0)));
+	});
+}
+
+const upgradeHeaders = (port: number, origin: string) =>
+	`Host: 127.0.0.1:${port}\r\nOrigin: ${origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+	'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
+
 describe('who may connect', () => {
 	it('allows the published app and http pages on loopback, nothing else', () => {
 		expect(originAllowed('https://khromov.github.io')).toBe(true);
@@ -89,6 +111,19 @@ describe('who may connect', () => {
 		expect(await rawUpgrade(port, { Host: `127.0.0.1:${port}` })).toBe(403);
 		// DNS rebinding: an allowed-looking origin, but the request came in under another name.
 		expect(await rawUpgrade(port, { Origin: 'http://localhost:5173', Host: `evil.example:${port}` })).toBe(403);
+	});
+
+	it('stays up for request targets URL parsing throws on, and for clients that reset while refused', async () => {
+		const { port } = await start();
+		// Any web page can make the browser send these.
+		for (const target of ['//', '//bad:99999', '///', '//[']) {
+			expect(await rawRequest(port, `GET ${target} HTTP/1.1\r\n${upgradeHeaders(port, 'https://evil.example')}`)).toBe(404);
+		}
+		for (let i = 0; i < 5; i++) {
+			await rawRequest(port, `GET ${BRIDGE.path} HTTP/1.1\r\n${upgradeHeaders(port, 'https://evil.example')}`, true);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(await rawUpgrade(port, { Origin: 'http://localhost:5173', Host: `127.0.0.1:${port}` })).toBe(101);
 	});
 });
 
@@ -134,6 +169,104 @@ describe('a session', () => {
 		expect((await client.next('error')).message).toMatch(/Refused by the bridge.*denylist/);
 		expect(await client.closed).toBe(1008);
 		expect(platform.printer?.frames).toEqual([]);
+	});
+
+	it('ends a session that sends JSON that is not a request object, and stays up', async () => {
+		const { port } = await start();
+		for (const text of ['null', '[]', '7']) {
+			const client = openClient(port);
+			await client.next('hello');
+			client.ws.send(text);
+			expect((await client.next('error')).message).toMatch(/Not a request/);
+			expect(await client.closed).toBe(1007);
+		}
+		const client = openClient(port);
+		expect(await client.next('hello')).toMatchObject({ bridge: 'pocket-print-bridge' });
+		client.ws.close();
+	});
+
+	it('runs one paired-device listing at a time, however many requests arrive', async () => {
+		const platform = fakePlatform();
+		let listings = 0;
+		const list = platform.listPaired;
+		platform.listPaired = async () => {
+			listings++;
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			return list();
+		};
+		const { port } = await start(platform);
+		const client = openClient(port);
+		await client.next('hello');
+		for (let i = 0; i < 5; i++) client.request({ type: 'list' });
+		for (let i = 0; i < 5; i++) expect((await client.next('printers')).printers).toHaveLength(1);
+		expect(listings).toBe(1);
+		client.ws.close();
+	});
+
+	it('does not open a printer for a page that left while the paired list was read', async () => {
+		const platform = fakePlatform();
+		const list = platform.listPaired;
+		platform.listPaired = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return list();
+		};
+		const { port } = await start(platform);
+		const client = openClient(port);
+		await client.next('hello');
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		client.ws.close();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(platform.opens).toEqual([]);
+	});
+
+	it('closes a link that opened after its page left, and only then frees the printer', async () => {
+		const platform = fakePlatform();
+		const open = platform.open;
+		let opening = false;
+		platform.open = async (...args) => {
+			opening = true;
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			return open(...args);
+		};
+		const { port } = await start(platform);
+		const first = openClient(port);
+		first.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await vi.waitFor(() => expect(opening).toBe(true));
+		first.ws.close();
+		await first.closed;
+
+		// The first open is still in flight: the printer is not free yet.
+		const second = openClient(port);
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect((await second.next('error')).message).toMatch(/already in use/);
+		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true));
+
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await second.next('opened')).toMatchObject({ address: TEST_BLUETOOTH_MAC });
+		second.ws.close();
+	});
+
+	it('frees the printer when a page goes away with only a TCP FIN, no close frame', async () => {
+		const { port } = await start();
+		const socket = connect(port, '127.0.0.1');
+		let text = '';
+		socket.on('data', (chunk) => (text += chunk.toString('latin1')));
+		socket.write(`GET ${BRIDGE.path} HTTP/1.1\r\n${upgradeHeaders(port, 'http://localhost:5173')}`);
+		const payload = Buffer.from(JSON.stringify({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 }));
+		const mask = Buffer.from([9, 8, 7, 6]);
+		const masked = Buffer.from(payload.map((byte, i) => byte ^ mask[i & 3]));
+		socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+		await vi.waitFor(() => expect(text).toContain('"type":"opened"'));
+		socket.end();
+
+		const next = openClient(port);
+		await vi.waitFor(async () => {
+			next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+			await next.next('opened', 200);
+		});
+		next.ws.close();
+		socket.destroy();
 	});
 
 	it('refuses USB text and anything sent before a printer is open', async () => {

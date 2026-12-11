@@ -62,12 +62,26 @@ function refuse(reason: string, detail?: unknown): never {
 	throw new PrinterError('forbidden', `Blocked before reaching the printer: ${reason}.`, detail);
 }
 
-/** True if `value` contains a `job_type` key (at any depth) that is not exactly 0. */
+/**
+ * True if `value` contains a `job_type` key (at any depth, in any case: the printer's parser
+ * may match keys case-insensitively) that is not exactly 0.
+ */
 function hasForbiddenJobType(value: unknown): boolean {
 	if (Array.isArray(value)) return value.some(hasForbiddenJobType);
 	if (typeof value !== 'object' || value === null) return false;
 	return Object.entries(value).some(([key, inner]) =>
-		key === 'job_type' ? inner !== 0 : hasForbiddenJobType(inner)
+		key.toLowerCase() === 'job_type' ? inner !== 0 : hasForbiddenJobType(inner)
+	);
+}
+
+/** True if some object in `value` has two keys that differ only in case. */
+function hasCaseTwinKeys(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(hasCaseTwinKeys);
+	if (typeof value !== 'object' || value === null) return false;
+	const keys = Object.keys(value);
+	return (
+		new Set(keys.map((key) => key.toLowerCase())).size !== keys.length ||
+		Object.values(value).some(hasCaseTwinKeys)
 	);
 }
 
@@ -110,6 +124,17 @@ function assertSafeJsonCommand(bytes: Uint8Array, what: string): void {
 	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
 		refuse(`a ${what} that is not a JSON object`);
 	}
+	// Read the text exactly as the printer's (C, cJSON-style) parser will. Only what
+	// JSON.stringify makes, which is all the app ever sends: JSON.parse keeps the last of two
+	// equal keys and the printer may take the first, so `"job_type":100,"job_type":0` would
+	// otherwise pass as 0. Printable ASCII only and no escapes at all: a C parser may cut a
+	// string at an escaped NUL ("re\u0000boot"), which the denylist would not see. And no keys
+	// that differ only in case: lookups there may ignore case ("JOB_TYPE").
+	if (JSON.stringify(parsed) !== json) refuse(`a ${what} that is not in canonical JSON form`);
+	if (!/^[\x20-\x7e]*$/.test(json) || json.includes('\\')) {
+		refuse(`a ${what} with escapes or characters outside printable ASCII`);
+	}
+	if (hasCaseTwinKeys(parsed)) refuse(`a ${what} with keys that differ only in case`);
 	const { method, params, id } = parsed as Record<string, unknown>;
 	if (typeof method !== 'string' || method === '') refuse('a command without a method');
 	if (typeof id !== 'number' || !Number.isInteger(id)) refuse('a command without a numeric id');

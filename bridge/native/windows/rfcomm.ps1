@@ -112,7 +112,8 @@ public static class PocketPrintRfcomm
         foreach (char c in value ?? "")
         {
             if (c == '"' || c == '\\') sb.Append('\\').Append(c);
-            else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+            // Pure ASCII out: the console's code page would garble (or break) anything else.
+            else if (c < ' ' || c > '~') sb.Append("\\u").Append(((int)c).ToString("x4"));
             else sb.Append(c);
         }
         return sb.Append('"').ToString();
