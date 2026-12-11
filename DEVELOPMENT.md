@@ -57,7 +57,7 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
    margin, like the official app's collages) or **Fit** (whole photo, white border). Drag or
    use the position slider, rotate. The dashed **safe area** shows what survives the
    printer's edge trim.
-3. **Connect printer**, then **Print**. Progress: prepare → send (chunk n/N) → print → done.
+3. **Connect by USB** (or **Connect over Bluetooth**), then **Print**. Progress: prepare → send (chunk n/N) → print → done.
    A print takes about 50 s; the first one after loading a pack also ejects the orange card
    and takes about 90 s.
 
@@ -90,7 +90,7 @@ brightness is mapped into the printable range: `V = max(r, g, b)` goes linearly 
 hue and saturation are kept. Saturated reds within 30° of pure red are then darkened by up to
 `red`. It is the last step of the colour pipeline, after the sliders, and applies to the
 preview and the JPEG alike. Code: [`zink-tone.ts`](src/lib/printer/zink-tone.ts), a port of
-`zink_tone2.py` (spec v2), checked against its reference vectors in
+the reference script `zink_tone2.py` (spec v2, not in this repository), checked against its reference vectors in
 `fixtures/zink_tone_v2.json` (the fixture also holds an `extreme` level, which the app no
 longer offers and the tests no longer check).
 
@@ -152,8 +152,7 @@ The 1S gates normal Bluetooth commands behind Xiaomi registration, but one legac
 open: **encryption type 2**, standard RC4 keyed with eight bytes taken from the printer's
 public Bluetooth address. No account, cloud, DH handshake or BLE write, and nothing on the
 printer changes. The key is public, so this is a compatibility codec, not security. The
-reverse engineering is in the research repository (`docs/FIRMWARE-BINDING.md`,
-"Account-free legacy RC4 path").
+reverse engineering behind it is in private research notes, not in this repository.
 
 | | Status |
 | --- | --- |
@@ -240,12 +239,12 @@ recomputed from it every time.
 
 **Live check without the browser.** [`scripts/bluetooth-smoke.ts`](scripts/bluetooth-smoke.ts)
 loads the app's own `hannto.ts` into Node (23.6+), checks the offline vectors, and only with
-`--live` sends one read-only `mixed_status` through the research repository's macOS
-`rfcomm_bridge`:
+`--live` sends one read-only `mixed_status` through the bridge's macOS helper
+(`bridge/dist/pocket-print-rfcomm`, built by `npm run bridge:build`):
 
 ```sh
 node scripts/bluetooth-smoke.ts --mac <address>                                   # offline only
-node scripts/bluetooth-smoke.ts --mac <address> --bridge <path>/rfcomm_bridge --live [--channel 2]
+node scripts/bluetooth-smoke.ts --mac <address> --live [--channel 2] [--helper <path>]
 ```
 
 It is dev-only and not part of the app. The tests never use a real address; they use a made-up,
@@ -325,7 +324,9 @@ photos and no device identifiers.
   denylist, the crop geometry and the safe-area formula.
 - **Tested on a real printer (macOS, Chrome):** connecting over WebUSB, the status readout and
   printing a browser-encoded 1040 × 1560 JPEG end to end. The protocol was first worked out with
-  a Python script (626 × 939 and 1040 × 1560 both print).
+  a Python script (626 × 939 and 1040 × 1560 both print). Over Bluetooth: status, device info
+  and a printed photo through the bridge on macOS, and directly over Web Serial in Chrome on
+  Android.
 - Bluetooth, against the fake printer speaking type-2 frames and a mock Web Serial port: the
   codec vectors, fragmented / junk / truncated / bad-checksum input, error events, wrong-address
   handling, the print flow's frames, and the Bluetooth floor. The bridge over real sockets with
@@ -333,5 +334,5 @@ photos and no device identifiers.
   floor, one session at a time, link loss, and the app's client end to end (status and a
   print). The route choice (serial first, bridge fallback, instructions only when needed).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
-  Windows and Linux (see Browser requirements), and Android. Over Bluetooth: Web Serial on
+  USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: Web Serial on
   Windows and Linux, and the bridge's Linux and Windows helpers.

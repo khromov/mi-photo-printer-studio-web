@@ -3,19 +3,20 @@
  *
  * Sends ONE read-only `mixed_status` to a real Xiaomi Portable Photo Printer 1S over Classic
  * Bluetooth (RFCOMM channel 1), using the app's own codec (src/lib/printer/hannto.ts, loaded
- * as-is), through the native macOS RFCOMM bridge from the research repository
- * (`scripts/bluetooth/rfcomm_bridge`, IOBluetooth: bytes on stdin/stdout, status on stderr).
+ * as-is), through the bridge's macOS RFCOMM helper (`bridge/dist/pocket-print-rfcomm`, built by
+ * `npm run bridge:build`; IOBluetooth: bytes on stdin/stdout, status on stderr).
  * No DH handshake, no BLE, no registration, no network. Nothing else can be sent: the command
  * is fixed.
  *
  *   node scripts/bluetooth-smoke.ts --mac <AA:BB:CC:DD:EE:FF>                       offline only
- *   node scripts/bluetooth-smoke.ts --mac <…> --bridge <path/to/rfcomm_bridge> --live
+ *   node scripts/bluetooth-smoke.ts --mac <…> --live [--helper <path>]   default: the built helper
  *   … --live --channel 2        another RFCOMM channel (default 1, the one verified)
  *
  * Needs Node 23.6+ (runs TypeScript directly). The printer must be on and paired with the Mac.
  * Exit code 0 only if a valid, decrypted status reply with the request's id came back.
  */
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
 	FrameReader,
 	buildLegacyJsonFrame,
@@ -61,7 +62,7 @@ function selfTest(): void {
 async function live(bridge: string, mac: string, channel: number): Promise<boolean> {
 	const key = deriveLegacyKey(mac);
 	const frame = buildLegacyJsonFrame(REQUEST, key, 1);
-	const child = spawn(bridge, [mac, String(channel)], { stdio: ['pipe', 'pipe', 'pipe'] });
+	const child = spawn(bridge, ['connect', mac, String(channel)], { stdio: ['pipe', 'pipe', 'pipe'] });
 	const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
 
 	// Log the bridge's status lines; wait for it to open RFCOMM channel 1.
@@ -161,10 +162,10 @@ const mac = normalizeMac(arg('mac') ?? '');
 if (!mac) fail('pass --mac with the printer\'s Bluetooth address, e.g. --mac AA:BB:CC:DD:EE:FF');
 selfTest();
 if (!process.argv.includes('--live')) {
-	console.log(`would send ${REQUEST} to ${mac}; add --bridge <rfcomm_bridge> --live to send it`);
+	console.log(`would send ${REQUEST} to ${mac}; add --live to send it`);
 	process.exit(0);
 }
-const bridge = arg('bridge') ?? fail('--live needs --bridge <path to rfcomm_bridge>');
+const bridge = arg('helper') ?? fileURLToPath(new URL('../bridge/dist/pocket-print-rfcomm', import.meta.url));
 const channel = Number(arg('channel') ?? '1');
 if (!Number.isInteger(channel) || channel < 1 || channel > 30) fail('--channel must be an RFCOMM channel, 1 to 30');
 const ok = await live(bridge, mac, channel);

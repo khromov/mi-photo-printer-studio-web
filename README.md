@@ -13,7 +13,9 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 
 - A **Xiaomi Portable Photo Printer 1S**, with photo paper loaded
 - A **USB-C cable** to connect it to your computer
-- **Chrome or Edge on a desktop computer** (Firefox and Safari can't talk to USB devices)
+- **Chrome or Edge on a desktop computer** (Firefox and Safari can't talk to USB devices).
+  USB is tested on macOS; on Windows the system's printer driver may hold on to the printer
+  and keep the browser from reaching it.
 
 **Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. If
 the browser can't reach the printer by itself (on a Mac it never can), the app asks you to run
@@ -23,8 +25,8 @@ print.
 ## How to use it
 
 1. Switch the printer on and wait for a **solid white LED**.
-2. Connect it to your computer with the USB-C cable, open the app and press **Connect
-   printer**, then pick the printer in the browser's list.
+2. Connect it to your computer with the USB-C cable, open the app and press **Connect by
+   USB**, then pick the printer in the browser's list.
 3. **Pick a photo**: drop it on the sheet or click to choose one. Drag it to adjust the crop,
    or switch between Fill, Inset and Fit.
 4. Press **Print** and keep the tab open until it's done. A print takes about a minute.
