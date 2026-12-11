@@ -5,9 +5,26 @@
  * real 1S, stays silent for methods it does not know (exactly like the firmware), and records
  * everything written to it.
  *
+ * With `bluetoothMac` it speaks the legacy Bluetooth path instead (hannto.ts): it decrypts
+ * type-2 frames, answers in type-2 frames, collects file frames, and, like the firmware,
+ * answers a command it cannot decrypt or parse with `event.rpt_err` -8201.
+ *
  * Deliberately not guarded by guard.ts: tests use it to prove that the protocol layer alone
  * never writes a forbidden frame.
  */
+import {
+	CHANNEL,
+	ENCODING,
+	ENCRYPTION,
+	INTERACTIVE,
+	decodeLegacyResponse,
+	deriveLegacyKey,
+	encodeFrame,
+	hexPreview,
+	legacyRc4,
+	parseFrames,
+	type Frame
+} from './hannto';
 import type { Transport } from './transport';
 import type { DeviceInfo, MixedStatus } from './types';
 
@@ -22,6 +39,13 @@ export const SAMPLE_DEVICE_INFO: DeviceInfo = {
 	mac: '00:00:5E:00:53:1A',
 	did: '000000000'
 };
+
+/**
+ * A made-up Bluetooth address for the Bluetooth tests: locally administered (bit 1 of the first
+ * octet), so no real device has it, and with every byte and nibble distinct so the legacy key
+ * permutation is fully exercised. Never put a real printer's address in the tests.
+ */
+export const TEST_BLUETOOTH_MAC = 'DA:7E:3C:95:B1:46';
 
 export const SAMPLE_STATUS: MixedStatus = {
 	category: 'idle',
@@ -76,6 +100,24 @@ export interface FakePrinterOptions {
 	badAck?: { chunk: number; text: string };
 	/** 0-based chunk index that gets no answer at all. */
 	silentChunk?: number;
+	/** Speak the legacy Bluetooth frames of the printer with this address instead of USB text. */
+	bluetoothMac?: string;
+	/** Bluetooth: methods answered with `event.rpt_err` (no id) instead of a reply. */
+	errorEventMethods?: string[];
+	/** Bluetooth: send `event.rpt_err` once this many file frames have arrived. */
+	errorEventAfterFileFrames?: number;
+}
+
+/** What the firmware sends when it cannot take a Bluetooth command. */
+export const PARSE_ERROR_EVENT = {
+	method: 'event.rpt_err',
+	params: { code: -8201, message: 'json parse error' }
+};
+
+export interface FakeFileFrame {
+	frame: Frame;
+	jobId: number;
+	payload: Uint8Array;
 }
 
 export interface FakeCommand {
@@ -108,6 +150,8 @@ export class FakePrinter implements Transport {
 	readonly commands: FakeCommand[] = [];
 	/** Parsed "cmd data" frames. */
 	readonly dataPackets: FakeDataPacket[] = [];
+	/** Bluetooth file frames (channel 2), decrypted. */
+	readonly fileFrames: FakeFileFrame[] = [];
 	/** Frames that are neither: raw text that the real printer's debug shell would read. */
 	readonly rawFrames: string[] = [];
 	closed = false;
@@ -118,12 +162,15 @@ export class FakePrinter implements Transport {
 	readonly deviceInfo: DeviceInfo;
 
 	readonly #options: FakePrinterOptions;
+	/** Bluetooth only: the legacy key. */
+	readonly #key: Uint8Array | null;
 	#onData: ((chunk: Uint8Array) => void) | null = null;
 	#onClose: ((error?: Error) => void) | null = null;
 	#job: FakeJob | null = null;
 
 	constructor(options: FakePrinterOptions = {}) {
 		this.#options = options;
+		this.#key = options.bluetoothMac ? deriveLegacyKey(options.bluetoothMac) : null;
 		this.silentMethods = new Set(options.silentMethods);
 		this.deviceInfo = options.deviceInfo ?? { ...SAMPLE_DEVICE_INFO };
 		this.status = options.status ?? { ...SAMPLE_STATUS };
@@ -131,10 +178,11 @@ export class FakePrinter implements Transport {
 
 	/** The JPEG as the printer received it, reassembled from the data packets. */
 	get receivedImage(): Uint8Array {
-		const total = this.dataPackets.reduce((sum, packet) => sum + packet.payload.length, 0);
+		const packets = this.#key ? this.fileFrames : this.dataPackets;
+		const total = packets.reduce((sum, packet) => sum + packet.payload.length, 0);
 		const image = new Uint8Array(total);
 		let offset = 0;
-		for (const packet of this.dataPackets) {
+		for (const packet of packets) {
 			image.set(packet.payload, offset);
 			offset += packet.payload.length;
 		}
@@ -150,6 +198,12 @@ export class FakePrinter implements Transport {
 		if (this.closed) throw new Error('fake printer is disconnected');
 		const frame = data.slice();
 		this.frames.push(frame);
+		if (this.#key) {
+			this.#handleBluetooth(frame, this.#key);
+			// Bytes take time on a real link: let replies and events arrive between writes.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			return;
+		}
 
 		const newline = frame.indexOf(0x0a);
 		const header = decoder.decode(newline < 0 ? frame : frame.subarray(0, newline));
@@ -174,8 +228,25 @@ export class FakePrinter implements Transport {
 	}
 
 	/** Push arbitrary bytes to the host, e.g. a late reply. */
-	inject(text: string): void {
-		this.#onData?.(encoder.encode(text));
+	inject(text: string | Uint8Array): void {
+		this.#onData?.(typeof text === 'string' ? encoder.encode(text) : text);
+	}
+
+	/** Bluetooth: a type-2 frame carrying `json`, exactly as the printer sends one. */
+	bluetoothFrame(json: string): Uint8Array<ArrayBuffer> {
+		if (!this.#key) throw new Error('not a Bluetooth fake');
+		return encodeFrame({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.response,
+			encoding: ENCODING.json,
+			arcMsgSn: 0,
+			msgSn: 0,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.legacyRc4,
+			split: false,
+			body: legacyRc4(this.#key, encoder.encode(json))
+		});
 	}
 
 	#end(error?: Error): void {
@@ -184,21 +255,57 @@ export class FakePrinter implements Transport {
 		this.#onClose?.(error);
 	}
 
-	#handleJson(text: string): void {
+	#handleBluetooth(bytes: Uint8Array, key: Uint8Array): void {
+		let frames: Frame[];
+		try {
+			frames = parseFrames(bytes);
+		} catch {
+			this.rawFrames.push(hexPreview(bytes));
+			return;
+		}
+		for (const frame of frames) {
+			if (frame.encryption !== ENCRYPTION.legacyRc4) {
+				// The registration-gated paths: the unbound 1S answers -8201.
+				this.#reply(PARSE_ERROR_EVENT);
+				continue;
+			}
+			const plain = decodeLegacyResponse(frame, key);
+			if (frame.channel === CHANNEL.json) {
+				if (!this.#handleJson(new TextDecoder().decode(plain))) this.#reply(PARSE_ERROR_EVENT);
+			} else if (frame.channel === CHANNEL.file && plain.length >= 4) {
+				const jobId = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0, true);
+				const payload = plain.subarray(4);
+				this.fileFrames.push({ frame, jobId, payload });
+				if (this.#job && jobId === this.#job.id) this.#job.received += payload.length;
+				if (this.fileFrames.length === this.#options.errorEventAfterFileFrames) {
+					this.#reply({ method: 'event.rpt_err', params: { code: -8005, message: 'transfer error' } });
+				}
+			} else {
+				this.rawFrames.push(hexPreview(frame.raw));
+			}
+		}
+	}
+
+	/** Handle one JSON command. False if it is not JSON at all. */
+	#handleJson(text: string): boolean {
 		let command: FakeCommand;
 		try {
 			command = JSON.parse(text) as FakeCommand;
 		} catch {
-			return;
+			return false;
 		}
 		this.commands.push(command);
 		const { method, params, id } = command;
-		if (this.silentMethods.has(method)) return;
+		if (this.silentMethods.has(method)) return true;
+		if (this.#options.errorEventMethods?.includes(method)) {
+			this.#reply(PARSE_ERROR_EVENT);
+			return true;
+		}
 
 		const custom = this.#options.methods?.[method];
 		if (custom) {
 			this.#reply({ result: custom(params), id });
-			return;
+			return true;
 		}
 
 		switch (method) {
@@ -208,18 +315,18 @@ export class FakePrinter implements Transport {
 				else if (name === 'big_data') this.#reply({ result: [SAMPLE_BIG_DATA], id });
 				// Properties the 1S does not have (off_interval, for one) come back empty.
 				else this.#reply({ result: {}, id });
-				return;
+				return true;
 			}
 			case 'mixed_status':
 				this.#reply({ result: this.status, id });
-				return;
+				return true;
 			case 'device_status':
 				this.#reply({ result: { ...this.status, time_left: SAMPLE_TIME_LEFT }, id });
-				return;
+				return true;
 			case 'print_job': {
 				if (this.#options.printJobReply) {
 					this.#reply({ ...this.#options.printJobReply, id });
-					return;
+					return true;
 				}
 				const fileSize = Number((params as { file_size?: unknown })?.file_size);
 				this.#job = {
@@ -231,25 +338,25 @@ export class FakePrinter implements Transport {
 				// What the real printer reports while busy is not captured; "printing" is a stand-in.
 				this.status = { ...this.status, category: 'printing', sub_category: 'printing' };
 				this.#reply({ result: { job_id: this.#job.id }, id });
-				return;
+				return true;
 			}
 			case 'job_info': {
 				const job = this.#job;
 				const wanted = Array.isArray(params) ? params[0] : undefined;
 				if (!job || wanted !== job.id) {
 					this.#reply({ result: [], id });
-					return;
+					return true;
 				}
 				const job_state = this.#jobState(job);
 				if (job_state === 'finished') {
 					this.status = { ...this.status, category: 'idle', sub_category: 'idle' };
 				}
 				this.#reply({ result: [{ job_id: job.id, job_state }], id });
-				return;
+				return true;
 			}
 			default:
 				// Unknown method: the real firmware sends nothing back.
-				return;
+				return true;
 		}
 	}
 
@@ -288,7 +395,9 @@ export class FakePrinter implements Transport {
 	}
 
 	#send(text: string): void {
-		const bytes = encoder.encode(this.#options.trailingNewline ? `${text}\n` : text);
+		const bytes = this.#key
+			? this.bluetoothFrame(text)
+			: encoder.encode(this.#options.trailingNewline ? `${text}\n` : text);
 		const size = this.#options.fragmentBytes ?? bytes.length;
 		setTimeout(() => {
 			for (let offset = 0; offset < bytes.length && !this.closed; offset += size) {

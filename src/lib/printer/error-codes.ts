@@ -62,7 +62,7 @@ const CODES: readonly ErrorCodeInfo[] = [
 		code: -8201,
 		title: "Printer can't parse messages",
 		advice:
-			'The official fix is to delete and re-add the printer in Xiaomi Home. That is a Bluetooth issue; USB should not be affected.'
+			'Over Bluetooth this app uses the legacy, MAC-keyed path, so it usually means the printer could not decrypt the command: check the Bluetooth address. USB is not affected.'
 	}
 ];
 

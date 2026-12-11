@@ -9,11 +9,24 @@
  *     as `help`, `bt …`, `producttest`, `otp`): only "cmd json" and "cmd data" frames pass
  *   - a `job_type` other than 0 (job_type 100 is a firmware upload)
  *
+ * Over Bluetooth the Web Serial transport runs every write through `assertSafeLegacyFrames`
+ * instead: only well-formed legacy (type-2) Hannto frames, JSON commands on channel 1 and image
+ * data on channel 2, and the decrypted command inside gets exactly the same checks.
+ *
  * This is a denylist, not the policy. The policy (which commands are sent at all) is the
  * allowlist in protocol.ts plus the `status: 'verified'` gate of the settings registry.
  */
-import { TRANSFER } from './config';
+import { BLUETOOTH, TRANSFER } from './config';
 import { PrinterError } from './errors';
+import {
+	CHANNEL,
+	ENCODING,
+	ENCRYPTION,
+	INTERACTIVE,
+	decodeLegacyResponse,
+	parseFrames,
+	type Frame
+} from './hannto';
 
 export const DENYLIST =
 	/ota|upgrade|firmware|update|reset|factory|restore|erase|format|producttest|otp|i2c|calib|reboot|mfg|service_mode|engine_init|log_file|upload/i;
@@ -74,33 +87,42 @@ function asciiPrefix(frame: Uint8Array, length: number): string {
 	return text;
 }
 
+/**
+ * The checks every JSON command gets, whatever carries it: one line of UTF-8, a JSON object
+ * with a method and an integer id, and clear of the denylist and the job_type rule.
+ */
+function assertSafeJsonCommand(bytes: Uint8Array, what: string): void {
+	let json: string;
+	try {
+		json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		refuse(`a ${what} that is not text`);
+	}
+	// A second line would be read by the printer's debug shell (USB); over Bluetooth there is
+	// no reason for one either.
+	if (/[\r\n]/.test(json)) refuse(`a ${what} with more than one line`);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(json);
+	} catch {
+		refuse(`a ${what} that is not valid JSON`);
+	}
+	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+		refuse(`a ${what} that is not a JSON object`);
+	}
+	const { method, params, id } = parsed as Record<string, unknown>;
+	if (typeof method !== 'string' || method === '') refuse('a command without a method');
+	if (typeof id !== 'number' || !Number.isInteger(id)) refuse('a command without a numeric id');
+	if (isDenylisted(json)) refuse(`${JSON.stringify(method)} is on the hard denylist`, parsed);
+	assertNotDenylisted(method, params);
+}
+
 /** Throws a `forbidden` PrinterError unless `frame` is a well-formed, non-denylisted frame. */
 export function assertSafeFrame(frame: Uint8Array): void {
 	const head = asciiPrefix(frame, 32);
 
 	if (head.startsWith(JSON_PREFIX)) {
-		let json: string;
-		try {
-			json = new TextDecoder('utf-8', { fatal: true }).decode(frame.subarray(JSON_PREFIX.length));
-		} catch {
-			refuse('a "cmd json" frame that is not text');
-		}
-		// A second line would be read by the printer's debug shell.
-		if (/[\r\n]/.test(json)) refuse('a "cmd json" frame with more than one line');
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(json);
-		} catch {
-			refuse('a "cmd json" frame that is not valid JSON');
-		}
-		if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-			refuse('a "cmd json" frame that is not a JSON object');
-		}
-		const { method, params, id } = parsed as Record<string, unknown>;
-		if (typeof method !== 'string' || method === '') refuse('a command without a method');
-		if (typeof id !== 'number' || !Number.isInteger(id)) refuse('a command without a numeric id');
-		if (isDenylisted(json)) refuse(`${JSON.stringify(method)} is on the hard denylist`, parsed);
-		assertNotDenylisted(method, params);
+		assertSafeJsonCommand(frame.subarray(JSON_PREFIX.length), '"cmd json" frame');
 		return;
 	}
 
@@ -114,4 +136,55 @@ export function assertSafeFrame(frame: Uint8Array): void {
 	}
 
 	refuse('not a "cmd json" or "cmd data" frame (raw debug-shell text is never sent)');
+}
+
+/* ---------------------------------------------------------------- Bluetooth */
+
+function assertLegacyFrame(frame: Frame, key: Uint8Array): void {
+	const where = `channel ${frame.channel}`;
+	if (frame.encryption !== ENCRYPTION.legacyRc4) {
+		refuse(`a Bluetooth frame with encryption type ${frame.encryption} (only the legacy type 2 is sent)`);
+	}
+	if (frame.interactive !== INTERACTIVE.request) refuse(`a Bluetooth ${where} frame that is not a request`);
+	if (frame.raw[2] !== 0 || (frame.attribute & 0xc000) !== 0) refuse('a Bluetooth frame with reserved bits set');
+
+	if (frame.channel === CHANNEL.json) {
+		if (frame.encoding !== ENCODING.json) refuse('a Bluetooth JSON frame without JSON encoding');
+		if (frame.split || frame.packageTotal !== 1 || frame.packageNumber !== 1 || frame.arcMsgSn !== 0) {
+			refuse('a Bluetooth JSON command that is not a single package');
+		}
+		assertSafeJsonCommand(decodeLegacyResponse(frame, key), 'Bluetooth JSON command');
+		return;
+	}
+
+	if (frame.channel === CHANNEL.file) {
+		if (frame.encoding !== ENCODING.file) refuse('a Bluetooth file frame without file encoding');
+		if (!frame.split || frame.packageNumber < 1 || frame.packageNumber > frame.packageTotal) {
+			refuse('a Bluetooth file frame with impossible package numbers');
+		}
+		if (frame.body.length < 5 || frame.body.length > BLUETOOTH.fileChunkSize + 4) {
+			refuse(`a Bluetooth file frame with a ${frame.body.length}-byte body`);
+		}
+		return;
+	}
+
+	// 255 is the DH handshake, 3 and 4 the registration-gated AES channels, 0 is unused.
+	refuse(`a Bluetooth frame on ${where} (only JSON on 1 and image data on 2 are sent)`);
+}
+
+/**
+ * Throws a `forbidden` PrinterError unless `bytes` is nothing but whole, well-formed legacy
+ * (type-2) Hannto frames: a JSON command on channel 1, whose decrypted body passes exactly the
+ * checks a USB "cmd json" frame gets, or image data on channel 2. `key` is the legacy key of
+ * the printer the transport is talking to.
+ */
+export function assertSafeLegacyFrames(bytes: Uint8Array, key: Uint8Array): void {
+	let frames: Frame[];
+	try {
+		frames = parseFrames(bytes);
+	} catch (error) {
+		refuse(`malformed Bluetooth frames (${error instanceof Error ? error.message : String(error)})`);
+	}
+	if (frames.length === 0) refuse('an empty Bluetooth write');
+	for (const frame of frames) assertLegacyFrame(frame, key);
 }

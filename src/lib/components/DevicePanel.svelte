@@ -1,11 +1,18 @@
 <script lang="ts">
+	import { dev } from '$app/env';
+	import { BRIDGE } from '../printer/bridge-protocol';
 	import { describeErrorCode } from '../printer/error-codes';
+	import { normalizeMac } from '../printer/hannto';
 	import { printer } from '../state/printer.svelte';
+
+	const ISSUES_URL = 'https://github.com/khromov/mi-photo-printer-studio-web/issues';
+	/** How to start the Bluetooth bridge: from this repository while developing, else from npm. */
+	const BRIDGE_COMMAND = dev ? 'npm run bridge' : `npx ${BRIDGE.name}`;
 
 	type Led = 'off' | 'on' | 'blink' | 'fault';
 
 	const readout = $derived.by((): { word: string; led: Led } => {
-		if (!printer.supported) return { word: 'No WebUSB', led: 'off' };
+		if (!printer.supported) return { word: 'Unsupported', led: 'off' };
 		if (printer.connection === 'connecting') return { word: 'Connecting', led: 'blink' };
 		if (!printer.connected) return { word: 'Not connected', led: 'off' };
 		if (printer.jobActive) return { word: 'Printing', led: 'blink' };
@@ -20,6 +27,13 @@
 		printer.connected && printer.status?.error ? describeErrorCode(printer.status.error) : null
 	);
 	const show = (value: unknown) => (value === undefined || value === null ? '––' : String(value));
+	const linkName = $derived(
+		printer.link === 'usb' ? 'USB' : printer.link === 'bluetooth' ? 'Bluetooth' : '––'
+	);
+
+	const connecting = $derived(printer.connection === 'connecting');
+	const macTyped = $derived(printer.bluetoothMac.trim() !== '');
+	const macValid = $derived(normalizeMac(printer.bluetoothMac) !== null);
 
 	// mixed_status is not polled during a job, so show what job_info reports instead.
 	const state = $derived.by(() => {
@@ -69,6 +83,10 @@
 				<dt>SKU</dt>
 				<dd>{show(printer.info?.sku)}</dd>
 			</div>
+			<div>
+				<dt>Link</dt>
+				<dd>{linkName}</dd>
+			</div>
 		</dl>
 	</div>
 
@@ -83,10 +101,11 @@
 	{#if !printer.supported}
 		<p class="problem">
 			{#if printer.secureContext}
-				This browser has no WebUSB. Open the page in Chrome or Edge to connect the printer. You can
-				still load a photo and check the crop here.
+				This browser cannot reach the printer. Open the page in Chrome or Edge on a desktop computer
+				to connect it. You can still load a photo and check the crop here.
 			{:else}
-				WebUSB only works on a secure page. Open this app over https:// or on http://localhost.
+				USB and Bluetooth only work on a secure page. Open this app over https:// or on
+				http://localhost.
 			{/if}
 		</p>
 	{:else if printer.connected}
@@ -99,24 +118,88 @@
 			</button>
 		</div>
 	{:else}
-		<div class="actions">
-			<button
-				type="button"
-				class="btn wide"
-				disabled={printer.connection === 'connecting'}
-				onclick={() => printer.connect()}
+		{#if printer.usbSupported}
+			<div class="actions">
+				<button type="button" class="btn wide" disabled={connecting} onclick={() => printer.connect()}>
+					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+						<path d="M9 1.5v9M5.5 4.5 9 1.5l3.5 3M4 8.5v2.2a5 5 0 0 0 10 0V8.5M9 15.7v1.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+					{connecting && printer.link === 'usb' ? 'Connecting…' : 'Connect by USB'}
+				</button>
+			</div>
+		{/if}
+
+		{#if printer.bridgeSupported || printer.directBluetooth}
+			<form
+				class="bluetooth"
+				onsubmit={(event) => {
+					event.preventDefault();
+					void printer.connectBluetooth();
+				}}
 			>
-				<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-					<path d="M9 1.5v9M5.5 4.5 9 1.5l3.5 3M4 8.5v2.2a5 5 0 0 0 10 0V8.5M9 15.7v1.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-				</svg>
-				{printer.connection === 'connecting' ? 'Connecting…' : 'Connect printer'}
-			</button>
-		</div>
+				{#if printer.directBluetooth}
+					<label for="bt-address" class="eyebrow">Printer's Bluetooth address</label>
+					<input
+						id="bt-address"
+						class="mono address"
+						type="text"
+						bind:value={printer.bluetoothMac}
+						placeholder="XX:XX:XX:XX:XX:XX"
+						maxlength="17"
+						autocomplete="off"
+						autocapitalize="characters"
+						spellcheck="false"
+						aria-invalid={macTyped && !macValid}
+						aria-describedby="bt-help"
+						disabled={connecting}
+					/>
+					<p id="bt-help" class="hint">
+						{#if macTyped && !macValid}
+							Six pairs of hex digits, like 12:34:56:78:9A:BC.
+						{:else}
+							Pair the printer with this computer first. Its address is in your Bluetooth settings.
+						{/if}
+					</p>
+				{/if}
+				<button type="submit" class="btn wide" disabled={connecting}>
+					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+						<path d="m4.5 5.5 8 7L9 15.5v-13l3.5 3-8 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+					{connecting && printer.link === 'bluetooth' ? 'Connecting…' : 'Connect over Bluetooth'}
+				</button>
+			</form>
+		{/if}
+
+		{#if printer.bluetoothChoices}
+			<div class="choices" role="group" aria-labelledby="choose-title">
+				<p id="choose-title" class="eyebrow">Which printer?</p>
+				{#each printer.bluetoothChoices as choice (choice.address)}
+					<button type="button" class="btn" onclick={() => printer.chooseBluetoothPrinter(choice)}>
+						{choice.name}
+					</button>
+				{/each}
+				<button type="button" class="btn btn-small" onclick={() => printer.cancelBluetoothChoice()}>
+					Cancel
+				</button>
+			</div>
+		{/if}
+
+		{#if printer.bridgeHelp}
+			<div class="bridge-help" role="status">
+				<p><strong>Bluetooth needs the Pocket Print bridge on this computer.</strong></p>
+				<ol>
+					<li>Pair the printer with this computer in its Bluetooth settings.</li>
+					<li>Run <code>{BRIDGE_COMMAND}</code> in a terminal and keep it open.</li>
+					<li>Press <em>Connect over Bluetooth</em> again.</li>
+				</ol>
+			</div>
+		{/if}
 	{/if}
 
 	<p class="hint">
-		For the Xiaomi Portable Photo Printer 1S. Switch it on (solid white LED) and connect it by
-		USB-C. Chrome or Edge only. Unofficial, not affiliated with Xiaomi.
+		For the Xiaomi Portable Photo Printer 1S. Switch it on (solid white LED), then connect it by
+		USB-C or over Bluetooth. Unofficial, not affiliated with Xiaomi.
+		<a href={ISSUES_URL} target="_blank" rel="noopener noreferrer">Having issues? Report them on GitHub.</a>
 	</p>
 </section>
 
@@ -242,6 +325,75 @@
 
 	.actions .btn {
 		flex: 1;
+	}
+
+	.bluetooth {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.address {
+		min-height: 44px;
+		padding: 0 12px;
+		border: 1.5px solid var(--line-strong);
+		border-radius: var(--radius-key);
+		background: var(--key);
+		font-size: 15px;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+
+	.address::placeholder {
+		color: var(--ink-soft);
+		opacity: 0.6;
+	}
+
+	.address[aria-invalid='true'] {
+		border-color: var(--accent);
+	}
+
+	.address:disabled {
+		background: var(--well);
+	}
+
+	.choices {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.choices .btn-small {
+		align-self: flex-start;
+	}
+
+	.bridge-help {
+		padding: 12px 14px;
+		border-radius: 12px;
+		background: var(--well);
+		font-size: 14px;
+	}
+
+	.bridge-help ol {
+		margin: 6px 0 0;
+		padding-left: 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	code {
+		padding: 1px 6px;
+		border-radius: 6px;
+		background: var(--key);
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		color: var(--ink);
+	}
+
+	.hint a {
+		color: var(--ink);
+		font-weight: 600;
 	}
 
 	.problem {

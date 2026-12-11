@@ -187,6 +187,31 @@ export const USB = {
 	readLength: 16384
 } as const;
 
+/**
+ * The printer over Classic Bluetooth on the legacy "encryption type 2" path (see hannto.ts),
+ * through Web Serial or the local bridge. Verified on a real 1S (firmware 2.1.2_0015, macOS,
+ * through the bridge): status, device info, and printing a photo with the values below. They
+ * come from Hannto's SDK and the official 1S plugin. Web Serial cannot reach the print channel
+ * on macOS (see DEVELOPMENT.md, Bluetooth).
+ */
+export const BLUETOOTH = {
+	/** Serial Port Profile. The port chooser only lists Bluetooth ports with this service. */
+	sppServiceClassId: '00001101-0000-1000-8000-00805f9b34fb',
+	/** Web Serial requires a baud rate; RFCOMM ignores it. */
+	baudRate: 115200,
+	/** Web Serial receive buffer, bytes. */
+	readBufferSize: 16384,
+	/** Image bytes per file frame. Hannto's SDK sends 892 on this path (a 918-byte frame). */
+	fileChunkSize: 892,
+	/** File frames per write. The official 1S plugin sends 3 at a time. */
+	framesPerWrite: 3,
+	/**
+	 * `print_job` `channel` over Classic Bluetooth. The official 1S plugin sends 528 on Android
+	 * (16 on iOS, where the printer connects back); over USB it is 2. Printed fine with 528.
+	 */
+	printJobChannel: 528
+} as const;
+
 /** `print_job` parameters, as verified on hardware. `file_size` is added per job. */
 export const JOB = {
 	job_type: 0,

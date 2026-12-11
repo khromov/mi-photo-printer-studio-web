@@ -16,7 +16,9 @@
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test": "vitest run",
-		"test:watch": "vitest"
+		"test:watch": "vitest",
+		"bridge": "node bridge/build.mjs && node bridge/dist/cli.js",
+		"bridge:build": "node bridge/build.mjs"
 	},
 	"devDependencies": {
 		"@fontsource-variable/bricolage-grotesque": "^5.3.1",

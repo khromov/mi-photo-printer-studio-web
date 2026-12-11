@@ -1,6 +1,8 @@
 # Developer notes
 
-Pocket Print for Xiaomi prints on a Xiaomi Portable Photo Printer 1S over **WebUSB**. It is
+Pocket Print for Xiaomi prints on a Xiaomi Portable Photo Printer 1S over **WebUSB**, and
+connects over **Bluetooth** (directly through Web Serial where the browser can, otherwise
+through a small local bridge; see [Bluetooth](#bluetooth)). It is
 SvelteKit + Svelte 5 + TypeScript, built as a static site (`adapter-static`, `ssr = false`).
 Everything runs in the browser tab; the photo is never uploaded. For using the app, see the
 [README](README.md).
@@ -43,6 +45,8 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
   hand it back).
 - Tested path: macOS. On Windows the interface is printer-class, so the stock printer driver
   will probably hold it and WebUSB cannot claim it without a WinUSB driver. Untested.
+- Bluetooth needs the printer paired with the computer first, and either **Web Serial**
+  (desktop Chrome or Edge, not on macOS) or the local bridge. See [Bluetooth](#bluetooth).
 
 ## How the editor behaves
 
@@ -135,6 +139,116 @@ Three layers, each tested:
 When something goes wrong the app stops and reports where. It never sends a cancel or a
 resume to "recover".
 
+Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
+and the Web Serial transport has its own floor, `assertSafeLegacyFrames` in `guard.ts`: only
+well-formed legacy type-2 frames, JSON requests on channel 1 and image frames on channel 2; the
+decrypted command gets exactly the checks above. The DH handshake (channel 255), the AES
+channels (3 and 4), BLE and anything to do with Xiaomi registration are never sent.
+
+## Bluetooth
+
+The 1S gates normal Bluetooth commands behind Xiaomi registration, but one legacy path is
+open: **encryption type 2**, standard RC4 keyed with eight bytes taken from the printer's
+public Bluetooth address. No account, cloud, DH handshake or BLE write, and nothing on the
+printer changes. The key is public, so this is a compatibility codec, not security. The
+reverse engineering is in the research repository (`docs/FIRMWARE-BINDING.md`,
+"Account-free legacy RC4 path").
+
+| | Status |
+| --- | --- |
+| Codec (key, RC4, frames, stream parser) | checked against fixed vectors from the Python reference and Hannto's SDK |
+| Read-only JSON on this path | **verified live** (firmware 2.1.2_0015): `mixed_status` and `get_prop ["device_info"]`, on RFCOMM channels 1 and 2 |
+| The local bridge on macOS | **verified live**: the app's own client → bridge → channel 1, no address typed |
+| Web Serial on macOS | **cannot work** with this printer (below) |
+| Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
+| Printing (`print_job` + file frames + `job_info`) | **verified live**: a photo printed on macOS through the bridge, with the values in `BLUETOOTH` in `config.ts` (from Hannto's SDK and the official plugin) |
+
+The app itself shows none of this; it has a "Having issues? Report them on GitHub" link.
+
+**Why browsers struggle.** Only Classic RFCOMM carries this protocol. Web Bluetooth cannot: it
+speaks BLE only, and the printer's BLE channels need Xiaomi authentication. Web Serial can open
+RFCOMM ports, but only by *service type*: Chromium calls the OS lookup for the Serial Port
+Profile (`0x1101`; `getServiceRecordForUUID` on macOS) and connects to whatever channel that
+record names. The printer's service records:
+
+| Record | Service class | Profile list | RFCOMM channel |
+| --- | --- | --- | --- |
+| "Apple Inc." | Apple iAP2 | Serial Port 1.0 | 22 |
+| "WeChat" | WeChat | Serial Port 1.2 | 23 |
+| (unnamed) | Serial Port | Serial Port 1.2 | 2 |
+| none | the print protocol | | **1** (not advertised) |
+
+macOS matches `0x1101` anywhere in a record and the Apple record comes first, so Web Serial
+(and the OS's `/dev/cu.XiaomiPhotoPrinter1S-…` port) land on channel 22, which refuses:
+`NetworkError: Failed to open serial port`. Channels 1 and 2 both speak the print protocol
+(checked live with the smoke script). Other OSes may resolve `0x1101` to the unnamed record
+(channel 2) and work; nobody has tried.
+
+**What the app does** (`connectBluetooth` in `printer.svelte.ts`), behind one
+"Connect over Bluetooth" button:
+
+1. Not macOS, Web Serial available: try the printer's serial port directly, with the address
+   from the field (pre-filled from USB `device_info` or an earlier bridge connection, then
+   remembered). A port the site was already allowed is reused without the chooser. Success is a
+   `mixed_status` reply; a port that does not open, a 5 s silence or an undecryptable reply
+   counts as failure. Closing the chooser just stops.
+2. Otherwise, or after that failure: the **Pocket Print bridge** on this computer (below). It
+   reports the paired printers with their addresses, so on macOS nothing is typed.
+3. Only if the bridge was needed and is not running, the panel explains how to start it.
+
+**The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge`, for now
+`npm run bridge` from this repository) is a dependency-free Node CLI with a WebSocket server on
+`127.0.0.1:47320/v1` and a small per-OS helper that opens RFCOMM **by channel number**:
+a Swift binary on macOS (IOBluetooth), Python's standard library on Linux (BlueZ sockets),
+Windows PowerShell with its built-in C# compiler on Windows (Winsock `AF_BTH`). It accepts
+only the app's origins (the published site; `http://localhost` and `127.0.0.1` for
+development; `--allow-origin` for more) through a loopback `Host`; lists and opens only
+*paired* photo printers (no scanning); holds one connection at a time; and runs every frame
+through the same `assertSafeLegacyFrames` floor the app uses, bundled from `guard.ts`. The
+protocol between them is in [`bridge-protocol.ts`](src/lib/printer/bridge-protocol.ts), the
+app's side in [`local-bridge.ts`](src/lib/printer/local-bridge.ts). On the published site,
+Chrome asks once before a page may reach `127.0.0.1` (Local Network Access); that prompt only
+appears when the bridge is actually needed.
+
+**Wire** ([`hannto.ts`](src/lib/printer/hannto.ts), [`bluetooth.ts`](src/lib/printer/bluetooth.ts)):
+
+- Key from the address `m0…m5` in display order: `m2 m5 m3 (m0 & 0x0f) (m3 & 0xf0) m0 m1 m4`.
+  Fresh RC4 state for every frame body, in both directions; nothing carries over.
+- Frame: `7e 64 00 channel interactive encoding | arc_msg_sn u32 | msg_sn u32 | package total
+  u16 | package number u16 | attribute u16 | body | checksum | 7e`, little-endian; attribute
+  = body length | encryption << 10 | split << 13; checksum = sum of bytes 1 … last body byte.
+  No byte stuffing, so frames are found by length; the stream parser resyncs on the next
+  `7e` after a bad candidate.
+- Command: compact JSON, RC4, channel 1, request 6, JSON encoding 3, package 1/1, type 2.
+  `{"method":"mixed_status","params":{},"id":1}` is a 66-byte frame. Replies come back the
+  same way and are matched by `id`, exactly as over USB.
+- A command the printer cannot take is answered with an id-less
+  `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`, which
+  fails the waiting request at once. A reply that does not decrypt to JSON fails it too: both
+  almost always mean a wrong address.
+- Image: `print_job` with `channel: 528` (what the official plugin sends over
+  Classic Bluetooth on Android; USB uses 2), then file frames on channel 2, encoding 2, split
+  flag, packages 1…N, each body RC4(job id u32 LE + 892 JPEG bytes), three frames per write.
+  Nothing acknowledges them; a reported error stops the transfer. Then `job_info` polling.
+
+**The address** (direct route only) is typed into the Printer panel, filled in from USB
+`device_info`, or taken from the bridge's pairing list, and after a successful Bluetooth
+connection remembered in this browser's `localStorage`. Only the address: the key is
+recomputed from it every time.
+
+**Live check without the browser.** [`scripts/bluetooth-smoke.ts`](scripts/bluetooth-smoke.ts)
+loads the app's own `hannto.ts` into Node (23.6+), checks the offline vectors, and only with
+`--live` sends one read-only `mixed_status` through the research repository's macOS
+`rfcomm_bridge`:
+
+```sh
+node scripts/bluetooth-smoke.ts --mac <address>                                   # offline only
+node scripts/bluetooth-smoke.ts --mac <address> --bridge <path>/rfcomm_bridge --live [--channel 2]
+```
+
+It is dev-only and not part of the app. The tests never use a real address; they use a made-up,
+locally administered one (`TEST_BLUETOOTH_MAC`).
+
 ## Advanced panel and the settings registry
 
 The **Advanced** panel (collapsed by default) is generated from
@@ -185,7 +299,11 @@ translated in [`error-codes.ts`](src/lib/printer/error-codes.ts).
 
 ```
 src/lib/printer/     framework-free: config, protocol, guard, settings registry, error codes,
-                     WebUSB transport, image preparation, tests (fake printer in test-utils.ts)
+                     WebUSB transport, Bluetooth codec (hannto.ts), Bluetooth wire format,
+                     Web Serial transport, image preparation, tests (fake printer in test-utils.ts)
+bridge/              the local Bluetooth bridge (own npm package: CLI, WebSocket server, per-OS
+                     RFCOMM helpers in native/, tests against a fake platform)
+scripts/             dev-only Bluetooth smoke check (not part of the app)
 src/lib/state/       Svelte 5 rune stores (printer connection, photo editor)
 src/lib/components/  thin UI: paper preview, controls, device panel, print panel, Advanced panel
 docs/screenshots/    README screenshot
@@ -204,5 +322,12 @@ photos and no device identifiers.
 - **Tested on a real printer (macOS, Chrome):** connecting over WebUSB, the status readout and
   printing a browser-encoded 1040 × 1560 JPEG end to end. The protocol was first worked out with
   a Python script (626 × 939 and 1040 × 1560 both print).
+- Bluetooth, against the fake printer speaking type-2 frames and a mock Web Serial port: the
+  codec vectors, fragmented / junk / truncated / bad-checksum input, error events, wrong-address
+  handling, the print flow's frames, and the Bluetooth floor. The bridge over real sockets with
+  a fake platform: the WebSocket server, origin / host refusal, pairing-list-only opens, the
+  floor, one session at a time, link loss, and the app's client end to end (status and a
+  print). The route choice (serial first, bridge fallback, instructions only when needed).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
-  Windows and Linux (see Browser requirements), and Android.
+  Windows and Linux (see Browser requirements), and Android. Over Bluetooth: Web Serial on
+  Windows and Linux, and the bridge's Linux and Windows helpers.

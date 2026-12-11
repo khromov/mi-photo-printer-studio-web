@@ -9,6 +9,10 @@
  * Framework-free. Everything that reaches the transport goes through `PrinterClient`, which
  * can only produce: the four core commands, the commands of settings-registry entries marked
  * 'verified', and data packets for the job it just created. guard.ts is the floor under that.
+ *
+ * The same client drives Bluetooth: a `WireFormat` decides how commands, replies and image data
+ * look on the wire (USB text above, or legacy Hannto frames, see bluetooth.ts), and everything
+ * else (queue, allowlist, timeouts, idle check, job polling) stays exactly as it is.
  */
 import { JOB, TIMING, TRANSFER } from './config';
 import { describeErrorCode, errorCodeOf } from './error-codes';
@@ -35,7 +39,7 @@ import type {
 
 const encoder = new TextEncoder();
 
-/* ------------------------------------------------------------------ framing */
+/* --------------------------------------------------------------- wire format */
 
 export function encodeJsonCommand(
 	method: string,
@@ -68,6 +72,78 @@ export function splitChunks(data: Uint8Array, size: number = TRANSFER.chunkSize)
 		chunks.push(data.subarray(offset, offset + size));
 	}
 	return chunks;
+}
+
+/** `print_job` parameters without `file_size`. `job_type` is always 0: a photo. */
+export interface JobParams {
+	readonly job_type: 0;
+	readonly media_size: number;
+	readonly media_type: number;
+	readonly copies: number;
+	readonly channel: number;
+}
+
+/** One write that carries part of the image. */
+export interface ImageWrite {
+	bytes: Uint8Array<ArrayBuffer>;
+	/** JPEG bytes inside, for progress. */
+	imageBytes: number;
+	/** The exact text the printer answers this write with (USB). Absent: no answer comes. */
+	ack?: string;
+	/** Wire-log line for this write; absent keeps a long transfer from flooding the log. */
+	log?: string;
+}
+
+/**
+ * How commands, replies and image data look on one kind of link. `PrinterClient` does the
+ * rest, identically for every link.
+ */
+export interface WireFormat {
+	readonly link: 'usb' | 'bluetooth';
+	/** `print_job` parameters on this link. */
+	readonly job: JobParams;
+	/**
+	 * Bluetooth answers a command it cannot take with an `event.rpt_err` that carries no id.
+	 * When set, such an event fails the request (or the transfer) that is waiting.
+	 */
+	readonly errorEvents: boolean;
+	/** Wire-log prefix for a command: what carries the JSON. */
+	readonly commandLabel: string;
+	/** One JSON command, ready for `Transport.send`. */
+	command(method: string, params: unknown, id: number): Uint8Array<ArrayBuffer>;
+	/**
+	 * Bytes from the transport → reply text for the receive buffer, plus anything to log.
+	 * `unreadable` describes something that arrived for us but could not be read (Bluetooth:
+	 * a reply encrypted under another key, i.e. a wrong address); it fails the waiting request.
+	 */
+	receive(chunk: Uint8Array): { text: string; notes: string[]; unreadable?: string };
+	/** The JPEG for job `jobId`, as the writes that carry it, in order. */
+	imageWrites(jobId: number, jpeg: Uint8Array): ImageWrite[];
+}
+
+/** The verified USB wire: "cmd json" lines, bare JSON replies, acknowledged "cmd data" packets. */
+export function usbWireFormat(): WireFormat {
+	const decoder = new TextDecoder();
+	return {
+		link: 'usb',
+		job: JOB,
+		errorEvents: false,
+		commandLabel: 'cmd json',
+		command: encodeJsonCommand,
+		receive: (chunk) => ({ text: decoder.decode(chunk, { stream: true }), notes: [] }),
+		imageWrites: (jobId, jpeg) => {
+			const chunks = splitChunks(jpeg, TRANSFER.chunkSize);
+			return chunks.map((chunk, i) => {
+				const extLen = chunk.length + 4;
+				return {
+					bytes: encodeDataPacket(jobId, chunk),
+					imageBytes: chunk.length,
+					ack: dataAckLine(extLen),
+					log: `cmd data EXTLEN=${extLen} [job ${jobId}, chunk ${i + 1}/${chunks.length}, ${chunk.length} bytes]`
+				};
+			});
+		}
+	};
 }
 
 /* ---------------------------------------------------------------- allowlist */
@@ -248,6 +324,44 @@ export function findJsonReply(
 	}
 }
 
+export interface PrinterErrorEvent {
+	/** The printer's error code, if it gave a numeric one. */
+	code: number | null;
+	message: string;
+	event: Record<string, unknown>;
+}
+
+/**
+ * The first complete `event.rpt_err` in the receive buffer, e.g.
+ * `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`.
+ */
+export function findErrorEvent(buffer: string): PrinterErrorEvent | null {
+	let from = 0;
+	for (;;) {
+		const start = buffer.indexOf('{', from);
+		if (start < 0) return null;
+		const end = endOfObject(buffer, start);
+		if (end < 0) return null;
+		try {
+			const parsed: unknown = JSON.parse(buffer.slice(start, end));
+			if (isPlainObject(parsed) && parsed.method === 'event.rpt_err') {
+				const params = isPlainObject(parsed.params) ? parsed.params : {};
+				const code = typeof params.code === 'number' ? params.code : null;
+				const message = typeof params.message === 'string' ? params.message : '';
+				return { code, message, event: parsed };
+			}
+		} catch {
+			// not JSON; keep scanning
+		}
+		from = end;
+	}
+}
+
+function describeErrorEvent({ code, message }: PrinterErrorEvent): string {
+	const known = code === null ? 'an error' : describeErrorCode(code);
+	return message ? `${known} ("${clip(message, 80)}")` : known;
+}
+
 /* ------------------------------------------------------------------- client */
 
 export type Timing = { [K in keyof typeof TIMING]: number };
@@ -261,9 +375,14 @@ export interface PrinterClientOptions {
 	log?: (entry: WireLogEntry) => void;
 	/** Settings registry to enforce. Defaults to the real one; tests pass their own. */
 	settings?: readonly SettingEntry[];
+	/** How things look on the wire. Defaults to USB. */
+	wire?: WireFormat;
 }
 
-type Scan<T> = { done: true; value: T; end: number } | { done: false; unexpected?: string };
+type Scan<T> =
+	| { done: true; value: T; end: number }
+	/** `error`: give up now. `unexpected`: something else arrived (see `settleMs`). */
+	| { done: false; unexpected?: string; error?: Error };
 
 interface Waiter {
 	check(): void;
@@ -280,13 +399,15 @@ export class PrinterClient {
 	readonly #timing: Timing;
 	readonly #log: ((entry: WireLogEntry) => void) | undefined;
 	readonly #registry: readonly SettingEntry[];
-	readonly #decoder = new TextDecoder();
+	readonly #wire: WireFormat;
 	/** Read commands declared by the registry, and the last full reply to each of them. */
 	readonly #readKeys: ReadonlySet<string>;
 	readonly #replies = new Map<string, unknown>();
 	readonly #repliedAt = new Map<string, number>();
 
 	#rx = '';
+	/** Set when the wire format could not read something that arrived; cleared per request. */
+	#unreadable: string | null = null;
 	#waiter: Waiter | null = null;
 	#queue: Promise<unknown> = Promise.resolve();
 	#nextId: number;
@@ -299,6 +420,7 @@ export class PrinterClient {
 		this.#timing = { ...TIMING, ...options.timing };
 		this.#log = options.log;
 		this.#registry = options.settings ?? SETTINGS;
+		this.#wire = options.wire ?? usbWireFormat();
 		this.#readKeys = new Set(
 			this.#registry.flatMap((entry) => (entry.read ? [commandKey(entry.read)] : []))
 		);
@@ -315,6 +437,10 @@ export class PrinterClient {
 
 	get printing(): boolean {
 		return this.#printing;
+	}
+
+	get link(): WireFormat['link'] {
+		return this.#wire.link;
 	}
 
 	/** `get_prop ["device_info"]`: firmware, hardware revision, SKU, MAC… */
@@ -450,7 +576,7 @@ export class PrinterClient {
 		onProgress({ phase: 'creating', totalBytes });
 		const { result: created } = await this.#rpc(
 			'print_job',
-			{ ...JOB, file_size: totalBytes },
+			{ ...this.#wire.job, file_size: totalBytes },
 			this.#timing.rpcMs
 		);
 		const jobId = isPlainObject(created) ? created.job_id : undefined;
@@ -463,34 +589,48 @@ export class PrinterClient {
 		}
 		this.#activeJobId = jobId;
 
-		const chunks = splitChunks(jpeg, TRANSFER.chunkSize);
-		const totalChunks = chunks.length;
+		const writes = this.#wire.imageWrites(jobId, jpeg);
+		const totalChunks = writes.length;
 		let bytesSent = 0;
 		onProgress({ phase: 'sending', jobId, chunk: 0, totalChunks, bytesSent, totalBytes });
+		this.#discardStale();
 		for (let i = 0; i < totalChunks; i++) {
-			await this.#sendChunk(jobId, chunks[i], i + 1, totalChunks);
-			bytesSent += chunks[i].length;
+			await this.#sendImageWrite(jobId, writes[i], i + 1, totalChunks);
+			bytesSent += writes[i].imageBytes;
 			onProgress({ phase: 'sending', jobId, chunk: i + 1, totalChunks, bytesSent, totalBytes });
+		}
+		if (this.#wire.errorEvents && writes.at(-1)?.ack === undefined) {
+			// Nothing acknowledged the data: give a transfer error a moment to arrive before
+			// job_info polling starts (each poll discards what came before it).
+			await sleep(this.#timing.ackSettleMs);
+			this.#throwOnErrorEvent('the end of the transfer');
 		}
 		return { jobId, chunks: totalChunks };
 	}
 
-	async #sendChunk(jobId: number, chunk: Uint8Array, n: number, total: number): Promise<void> {
+	async #sendImageWrite(jobId: number, write: ImageWrite, n: number, total: number): Promise<void> {
 		if (jobId !== this.#activeJobId) {
 			throw new PrinterError(
 				'forbidden',
 				'Refusing to send image data for a job this session did not just create.'
 			);
 		}
-		const extLen = chunk.length + 4;
-		const ack = dataAckLine(extLen);
 		const where = `chunk ${n}/${total}`;
 		const stopped = 'The transfer was stopped; nothing was cancelled on the printer.';
 
 		this.#assertOpen();
+		const { ack } = write;
+		if (ack === undefined) {
+			// Nothing acknowledges these writes (Bluetooth): stop at the first error report.
+			if (write.log) this.#note('tx', write.log);
+			await this.#write(write.bytes);
+			this.#throwOnErrorEvent(where);
+			return;
+		}
+
 		this.#discardStale();
-		this.#note('tx', `cmd data EXTLEN=${extLen} [job ${jobId}, ${where}, ${chunk.length} bytes]`);
-		await this.#write(encodeDataPacket(jobId, chunk));
+		if (write.log) this.#note('tx', write.log);
+		await this.#write(write.bytes);
 		await this.#awaitRx<void>(
 			(buffer) => {
 				const at = buffer.indexOf(ack);
@@ -512,6 +652,18 @@ export class PrinterClient {
 						text
 					)
 			}
+		);
+	}
+
+	/** For writes nothing acknowledges: stop if the printer has reported an error meanwhile. */
+	#throwOnErrorEvent(where: string): void {
+		const event = this.#wire.errorEvents ? findErrorEvent(this.#rx) : null;
+		if (!event) return;
+		throw new PrinterError(
+			'rpc',
+			`The printer reported ${describeErrorEvent(event)} during ${where}. ` +
+				'The transfer was stopped; nothing was cancelled on the printer.',
+			event.event
 		);
 	}
 
@@ -570,14 +722,33 @@ export class PrinterClient {
 		this.#assertOpen();
 		const id = this.#nextId++;
 		this.#discardStale();
-		const frame = encodeJsonCommand(method, params, id);
-		this.#note('tx', `cmd json ${JSON.stringify({ method, params, id })}`);
+		const frame = this.#wire.command(method, params, id);
+		this.#note('tx', `${this.#wire.commandLabel} ${JSON.stringify({ method, params, id })}`);
 		await this.#write(frame);
 
 		const reply = await this.#awaitRx<Record<string, unknown>>(
 			(buffer) => {
 				const found = findJsonReply(buffer, id);
-				return found ? { done: true, value: found.reply, end: found.end } : { done: false };
+				if (found) return { done: true, value: found.reply, end: found.end };
+				const event = this.#wire.errorEvents ? findErrorEvent(buffer) : null;
+				if (event) {
+					const error = new PrinterError(
+						'rpc',
+						`The printer rejected ${method}: ${describeErrorEvent(event)}`,
+						event.event
+					);
+					return { done: false, error };
+				}
+				if (this.#unreadable !== null) {
+					const error = new PrinterError(
+						'unexpected-reply',
+						`The printer answered ${method}, but the answer could not be decrypted. ` +
+							'Check the Bluetooth address: the encryption key is made from it.',
+						this.#unreadable
+					);
+					return { done: false, error };
+				}
+				return { done: false };
 			},
 			{
 				timeoutMs,
@@ -636,7 +807,8 @@ export class PrinterClient {
 				throw error;
 			}
 			if (this.#closed) throw this.#closedError();
-			throw new PrinterError('transport', `USB write failed: ${messageOf(error)}`, error);
+			const link = this.#wire.link === 'usb' ? 'USB' : 'Bluetooth';
+			throw new PrinterError('transport', `${link} write failed: ${messageOf(error)}`, error);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -673,6 +845,11 @@ export class PrinterClient {
 					settle(() => resolve(result.value));
 					return;
 				}
+				const { error } = result;
+				if (error) {
+					settle(() => reject(error));
+					return;
+				}
 				const { unexpected } = result;
 				if (unexpected !== undefined && options.settleMs !== undefined && options.onUnexpected) {
 					const { onUnexpected } = options;
@@ -693,7 +870,12 @@ export class PrinterClient {
 	/* ------------------------------------------------------------- plumbing */
 
 	#onData(chunk: Uint8Array): void {
-		const text = this.#decoder.decode(chunk, { stream: true });
+		const { text, notes, unreadable } = this.#wire.receive(chunk);
+		for (const note of notes) this.#note('note', note);
+		if (unreadable !== undefined) {
+			this.#unreadable = unreadable;
+			this.#waiter?.check();
+		}
 		if (!text) return;
 		this.#note('rx', text.trim());
 		this.#rx += text;
@@ -722,6 +904,7 @@ export class PrinterClient {
 		const stale = this.#rx.trim();
 		if (stale) this.#note('note', `ignored late data: ${clip(stale)}`);
 		this.#rx = '';
+		this.#unreadable = null;
 	}
 
 	#note(dir: WireLogEntry['dir'], text: string): void {

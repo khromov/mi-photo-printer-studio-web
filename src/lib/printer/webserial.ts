@@ -1,0 +1,210 @@
+/**
+ * Web Serial transport for the printer's Classic Bluetooth Serial Port Profile (RFCOMM).
+ *
+ * Web Bluetooth cannot carry this protocol: it only speaks BLE, and the printer's BLE
+ * channels need Xiaomi authentication. Web Serial is the browser's one route to an RFCOMM
+ * port. It is a plain byte pipe; the frames come from bluetooth.ts, and every write is checked
+ * by `assertSafeLegacyFrames` first, whatever produced it.
+ *
+ * Browsers open these ports by service type only. On macOS that lookup lands on the 1S's Apple
+ * accessory channel (22), never its print channel (1), so `open()` fails with "NetworkError:
+ * Failed to open serial port" and the app falls back to the local bridge. Other systems may
+ * resolve to channel 2, which also speaks the print protocol; untried. A failure is reported as
+ * such, and nothing has been sent.
+ */
+import { BLUETOOTH } from './config';
+import { PrinterError } from './errors';
+import { assertSafeLegacyFrames } from './guard';
+import { deriveLegacyKey } from './hannto';
+import type { Transport } from './transport';
+
+/* The slice of the Web Serial API used here (Chromium; no @types package needed). */
+
+export interface SerialPortInfoLike {
+	usbVendorId?: number;
+	usbProductId?: number;
+	bluetoothServiceClassId?: number | string;
+}
+
+export interface SerialPortLike extends EventTarget {
+	readonly readable: ReadableStream<Uint8Array> | null;
+	readonly writable: WritableStream<Uint8Array> | null;
+	open(options: { baudRate: number; bufferSize?: number }): Promise<void>;
+	close(): Promise<void>;
+	getInfo(): SerialPortInfoLike;
+}
+
+interface SerialLike extends EventTarget {
+	getPorts(): Promise<SerialPortLike[]>;
+	requestPort(options?: {
+		filters?: Array<{ bluetoothServiceClassId?: string }>;
+		allowedBluetoothServiceClassIds?: string[];
+	}): Promise<SerialPortLike>;
+}
+
+function serial(): SerialLike | undefined {
+	if (typeof navigator === 'undefined') return undefined;
+	return (navigator as Navigator & { serial?: SerialLike }).serial;
+}
+
+/** Web Serial exists (desktop Chromium) and the page is a secure context. */
+export function isWebSerialSupported(): boolean {
+	return serial() !== undefined;
+}
+
+/**
+ * Show the browser's port chooser, limited to Bluetooth Serial Port Profile ports. The user
+ * picks the printer; nothing here scans for or iterates over devices. Must be called from a
+ * click handler.
+ */
+export function requestBluetoothPort(): Promise<SerialPortLike> {
+	const api = serial();
+	if (!api) return Promise.reject(new PrinterError('transport', 'This browser has no Web Serial.'));
+	return api.requestPort({
+		filters: [{ bluetoothServiceClassId: BLUETOOTH.sppServiceClassId }],
+		allowedBluetoothServiceClassIds: [BLUETOOTH.sppServiceClassId]
+	});
+}
+
+/** Is this the Serial Port Profile (16-bit 0x1101 or the full UUID)? */
+function isSppPort(port: SerialPortLike): boolean {
+	const id = port.getInfo().bluetoothServiceClassId;
+	return id === 0x1101 || (typeof id === 'string' && id.toLowerCase() === BLUETOOTH.sppServiceClassId);
+}
+
+/**
+ * The Bluetooth serial port this site was already allowed to use, if there is exactly one: a
+ * repeat connection then needs no chooser. Null otherwise (call requestBluetoothPort).
+ */
+export async function grantedBluetoothPort(): Promise<SerialPortLike | null> {
+	const api = serial();
+	if (!api) return null;
+	const ports = (await api.getPorts()).filter(isSppPort);
+	return ports.length === 1 ? ports[0] : null;
+}
+
+function describeDomError(error: unknown): string {
+	if (error instanceof Error) return error.name && error.name !== 'Error' ? `${error.name}: ${error.message}` : error.message;
+	return String(error);
+}
+
+export class WebSerialTransport implements Transport {
+	readonly port: SerialPortLike;
+
+	readonly #key: Uint8Array;
+	#writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+	#reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+	#readLoop: Promise<void> | null = null;
+	#onData: ((chunk: Uint8Array) => void) | null = null;
+	#onClose: ((error?: Error) => void) | null = null;
+	#closing = false;
+	#ended = false;
+	readonly #onDisconnect = () => this.#end(new Error('The Bluetooth serial port went away.'));
+
+	private constructor(port: SerialPortLike, key: Uint8Array) {
+		this.port = port;
+		this.#key = key;
+	}
+
+	/**
+	 * Open the port the user picked, for the printer with Bluetooth address `mac` (used only to
+	 * check outgoing frames). Nothing is written here. If the browser cannot open the port, the
+	 * error says so and that nothing was sent.
+	 */
+	static async open(port: SerialPortLike, mac: string): Promise<WebSerialTransport> {
+		const key = deriveLegacyKey(mac);
+		try {
+			await port.open({ baudRate: BLUETOOTH.baudRate, bufferSize: BLUETOOTH.readBufferSize });
+		} catch (error) {
+			throw new PrinterError(
+				'transport',
+				`The browser could not open the printer's Bluetooth serial port (${describeDomError(error)}). Nothing was sent.`,
+				error
+			);
+		}
+		if (!port.readable || !port.writable) {
+			await port.close().catch(() => {});
+			throw new PrinterError('transport', 'The Bluetooth serial port opened without streams. Nothing was sent.');
+		}
+		return new WebSerialTransport(port, key);
+	}
+
+	start(onData: (chunk: Uint8Array) => void, onClose: (error?: Error) => void): void {
+		if (this.#onData) throw new Error('transport already started');
+		this.#onData = onData;
+		this.#onClose = onClose;
+		this.port.addEventListener('disconnect', this.#onDisconnect);
+		this.#readLoop = this.#read();
+	}
+
+	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
+		// The Bluetooth floor: only well-formed legacy frames, and the commands inside pass the
+		// same allowlist-independent checks as over USB.
+		assertSafeLegacyFrames(data, this.#key);
+		if (this.#closing || this.#ended || !this.port.writable) {
+			throw new PrinterError('closed', 'The printer is no longer connected.');
+		}
+		this.#writer ??= this.port.writable.getWriter();
+		await this.#writer.write(data);
+	}
+
+	/** Stop reading, release the streams and close the port (which drops the RFCOMM link). */
+	async close(): Promise<void> {
+		if (this.#closing) return;
+		this.#closing = true;
+		this.port.removeEventListener('disconnect', this.#onDisconnect);
+		try {
+			await this.#reader?.cancel().catch(() => {});
+			await this.#readLoop?.catch(() => {});
+			const writer = this.#writer;
+			this.#writer = null;
+			if (writer) {
+				// abort() also fails a write that is stuck on a dead link.
+				await writer.abort().catch(() => {});
+				writer.releaseLock();
+			}
+			await this.port.close().catch(() => {});
+		} finally {
+			this.#end();
+		}
+	}
+
+	async #read(): Promise<void> {
+		// After a recoverable error (framing, parity, buffer overrun) the port hands out a new
+		// `readable`; after a fatal one (the link dropped) it is null.
+		while (!this.#closing && this.port.readable) {
+			const reader = this.port.readable.getReader();
+			this.#reader = reader;
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) {
+						// Only close() should end the stream; anything else is a lost link.
+						if (!this.#closing) this.#end(new Error('The Bluetooth connection was lost.'));
+						return;
+					}
+					if (value && value.length > 0) this.#onData?.(value);
+				}
+			} catch (error) {
+				if (this.#closing) return;
+				if (!this.port.readable) {
+					this.#end(new Error(describeDomError(error)));
+					return;
+				}
+			} finally {
+				reader.releaseLock();
+				this.#reader = null;
+			}
+		}
+		if (!this.#closing) this.#end(new Error('The Bluetooth connection was lost.'));
+	}
+
+	#end(error?: Error): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		this.#onClose?.(error);
+		// The link went away by itself: still release the port, or the browser keeps it "open"
+		// and the next connect fails.
+		if (error && !this.#closing) void this.close();
+	}
+}

@@ -45,8 +45,8 @@ describe('printer error codes', () => {
 		expect(describeErrorCode(code)).toContain(`${title} (${code})`);
 	});
 
-	it('explains -8201 as the Bluetooth-only parse problem', () => {
-		expect(describeErrorCode(-8201)).toMatch(/re-add the printer in Xiaomi Home.*Bluetooth/);
+	it('explains -8201 as the Bluetooth-only parse problem, most likely a wrong address', () => {
+		expect(describeErrorCode(-8201)).toMatch(/Bluetooth.*check the Bluetooth address/);
 	});
 
 	it('does not invent a meaning for -7113', () => {

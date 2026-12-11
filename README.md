@@ -15,6 +15,10 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 - A **USB-C cable** to connect it to your computer
 - **Chrome or Edge on a desktop computer** (Firefox and Safari can't talk to USB devices)
 
+**Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. If
+the browser can't reach the printer by itself (on a Mac it never can), the app asks you to run
+the small Pocket Print bridge, `npx pocket-print-bridge`, and keep it open while you print.
+
 ## How to use it
 
 1. Switch the printer on and wait for a **solid white LED**.

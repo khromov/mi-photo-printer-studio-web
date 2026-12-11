@@ -1,0 +1,59 @@
+/**
+ * Test-only: a Platform whose "Bluetooth" is the app's fake printer in Bluetooth mode. Nothing
+ * here touches a radio. The CLI must not import this file.
+ */
+import { FakePrinter, TEST_BLUETOOTH_MAC, type FakePrinterOptions } from '../../src/lib/printer/test-utils';
+import { BridgeError, type Link, type PairedDevice, type Platform } from './platform';
+
+export interface FakePlatform extends Platform {
+	/** The printer behind the most recent open(), if any. */
+	printer: FakePrinter | null;
+	opens: Array<{ address: string; channel: number }>;
+	/** Make the next open() fail like a sleeping printer. */
+	failNextOpen: string | null;
+}
+
+export const FAKE_DEVICES: PairedDevice[] = [
+	{ name: 'Studio Headphones', address: '02:00:00:00:00:01' },
+	// macOS reports lowercase, hyphenated addresses through some APIs; the bridge normalises.
+	{ name: 'Xiaomi...Photo Printer 1S-B146', address: TEST_BLUETOOTH_MAC.toLowerCase().replaceAll(':', '-') }
+];
+
+export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatform {
+	const platform: FakePlatform = {
+		name: 'fake',
+		printer: null,
+		opens: [],
+		failNextOpen: null,
+		listPaired: async () => FAKE_DEVICES.map((device) => ({ ...device })),
+		open: async (address, channel, events): Promise<Link> => {
+			platform.opens.push({ address, channel });
+			if (platform.failNextOpen) {
+				const reason = platform.failNextOpen;
+				platform.failNextOpen = null;
+				throw new BridgeError(reason);
+			}
+			const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, ...printerOptions });
+			platform.printer = printer;
+			let closing = false;
+			printer.start(
+				(chunk) => events.data(chunk.slice()),
+				() => {
+					if (!closing) events.closed('The printer closed the Bluetooth connection.');
+				}
+			);
+			return {
+				write: (bytes) => {
+					void printer.send(bytes.slice() as Uint8Array<ArrayBuffer>);
+					return true;
+				},
+				onDrain: (callback) => callback(),
+				close: () => {
+					closing = true;
+					void printer.close();
+				}
+			};
+		}
+	};
+	return platform;
+}

@@ -1,13 +1,29 @@
 /**
  * Reactive view of the printer connection for the UI. All protocol work is delegated to
  * `PrinterClient`; this file only owns connection lifecycle and what the panels display.
+ *
+ * Two links: USB (WebUSB) and Bluetooth on the legacy MAC-keyed path, reached either through
+ * the Pocket Print bridge on this computer (the address comes from the pairing) or, where the
+ * browser can open the port, directly through Web Serial (the address is typed in). The same
+ * client and allowlist serve all of them.
  */
+import { bluetoothWireFormat } from '../printer/bluetooth';
+import type { PairedPrinter } from '../printer/bridge-protocol';
 import { TIMING } from '../printer/config';
 import { PrinterError, isPrinterError } from '../printer/errors';
-import { PrinterClient, isReadyToPrint } from '../printer/protocol';
+import { normalizeMac } from '../printer/hannto';
+import { PrinterClient, isReadyToPrint, type WireFormat } from '../printer/protocol';
 import type { SettingValue, SettingValues } from '../printer/settings';
 import type { Transport } from '../printer/transport';
 import type { DeviceInfo, MixedStatus, PrintProgress, WireLogEntry } from '../printer/types';
+import { BridgeSession } from '../printer/local-bridge';
+import {
+	WebSerialTransport,
+	grantedBluetoothPort,
+	isWebSerialSupported,
+	requestBluetoothPort,
+	type SerialPortLike
+} from '../printer/webserial';
 import {
 	WebUsbTransport,
 	findPermittedPrinter,
@@ -17,6 +33,30 @@ import {
 } from '../printer/webusb';
 
 export type Connection = 'disconnected' | 'connecting' | 'connected';
+
+export type Link = WireFormat['link'];
+
+/**
+ * Where the Bluetooth address is remembered, in this browser only, after a successful
+ * connection. Only the address: the legacy key is recomputed from it every time.
+ */
+const MAC_STORAGE_KEY = 'pocket-print.bluetooth-address';
+
+function loadMac(): string {
+	try {
+		return normalizeMac(localStorage.getItem(MAC_STORAGE_KEY) ?? '') ?? '';
+	} catch {
+		return '';
+	}
+}
+
+function saveMac(mac: string): void {
+	try {
+		localStorage.setItem(MAC_STORAGE_KEY, mac);
+	} catch {
+		// storage blocked: the field still works for this visit
+	}
+}
 
 export type JobPhase = 'idle' | 'preparing' | 'checking' | 'sending' | 'printing' | 'finished' | 'error';
 
@@ -50,7 +90,13 @@ function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function describeConnectFailure(error: unknown): string {
+function describeConnectFailure(error: unknown, link: Link): string {
+	if (link === 'bluetooth') {
+		if (isPrinterError(error, 'timeout')) {
+			return 'The printer did not answer over Bluetooth. Check that it is switched on and awake (solid white LED) and that no other app or phone is connected to it.';
+		}
+		return describe(error);
+	}
 	if (isPrinterError(error, 'timeout')) {
 		return 'The printer did not answer. Is it switched on (solid white LED)?';
 	}
@@ -80,12 +126,34 @@ function fromProgress(progress: PrintProgress): Partial<JobView> {
 	}
 }
 
-class Printer {
+/** Exported for tests; the app uses the `printer` instance below. */
+export class Printer {
 	/** WebUSB is available. */
-	supported = $state(true);
+	usbSupported = $state(true);
+	/** Web Serial is available: the direct Bluetooth route (needs the address). */
+	bluetoothSupported = $state(false);
+	/** WebSockets are available: the Bluetooth route through the local bridge. */
+	bridgeSupported = $state(true);
 	secureContext = $state(true);
+	/** At least one way to reach the printer. */
+	readonly supported = $derived(this.usbSupported || this.bridgeSupported || this.bluetoothSupported);
+	/** macOS: Web Serial cannot reach the print channel there, so Bluetooth goes via the bridge. */
+	isMac = $state(false);
+	/** Try the printer's serial port directly before the bridge (needs the address). */
+	readonly directBluetooth = $derived(this.bluetoothSupported && !this.isMac);
+	/** The bridge was needed and is not running: show how to start it. */
+	bridgeHelp = $state(false);
+	/** Several paired printers: the user picks one (the bridge session waits meanwhile). */
+	bluetoothChoices = $state.raw<PairedPrinter[] | null>(null);
 
 	connection = $state<Connection>('disconnected');
+	/** The link in use, or being connected. Null while disconnected. */
+	link = $state<Link | null>(null);
+	/**
+	 * The printer's Bluetooth address, as typed (the field binds to it). Remembered after a
+	 * successful Bluetooth connection; filled in from USB `device_info` when still empty.
+	 */
+	bluetoothMac = $state('');
 	info = $state.raw<DeviceInfo | null>(null);
 	status = $state.raw<MixedStatus | null>(null);
 	/** Parsed values for the settings panel, keyed by registry id. */
@@ -104,6 +172,9 @@ class Printer {
 	readonly ready = $derived(this.connected && isReadyToPrint(this.status));
 
 	#client: PrinterClient | null = null;
+	/** A bridge session waiting for the user to pick one of several printers. */
+	#bridge: BridgeSession | null = null;
+	/** The USB device in use, to match `disconnect` events. */
 	#device: USBDevice | null = null;
 	#pollTimer: ReturnType<typeof setInterval> | undefined;
 	#refreshing = false;
@@ -112,8 +183,25 @@ class Printer {
 	/** Call once from the page. Returns a cleanup function. */
 	init(): () => void {
 		this.secureContext = window.isSecureContext;
-		this.supported = isWebUsbSupported();
-		if (!this.supported) return () => {};
+		this.usbSupported = isWebUsbSupported();
+		this.bluetoothSupported = isWebSerialSupported();
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string; mobile?: boolean } };
+		const platform = nav.userAgentData?.platform ?? navigator.platform ?? '';
+		// The bridge is a desktop program: phones and tablets never fall back to it.
+		const mobile = nav.userAgentData?.mobile ?? /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+		this.isMac = /mac/i.test(platform) && !mobile;
+		this.bridgeSupported = typeof WebSocket !== 'undefined' && !mobile;
+		this.bluetoothMac ||= loadMac();
+
+		// The browser releases the interface or port on unload anyway; this makes it immediate.
+		const onPageHide = () => void this.#client?.close().catch(() => {});
+		window.addEventListener('pagehide', onPageHide);
+		const stop = () => {
+			window.removeEventListener('pagehide', onPageHide);
+			this.#stopPolling();
+			void this.#client?.close().catch(() => {});
+		};
+		if (!this.usbSupported) return stop;
 
 		const onDisconnect = (event: USBConnectionEvent) => {
 			if (event.device === this.#device) this.#lost('The printer was switched off or unplugged.');
@@ -123,12 +211,8 @@ class Printer {
 				void this.#open(event.device, true);
 			}
 		};
-		// The browser releases the interface on unload anyway; this makes it immediate.
-		const onPageHide = () => void this.#client?.close().catch(() => {});
-
 		navigator.usb.addEventListener('disconnect', onDisconnect);
 		navigator.usb.addEventListener('connect', onConnect);
-		window.addEventListener('pagehide', onPageHide);
 
 		// Reconnect to a printer this origin was already allowed to use.
 		findPermittedPrinter()
@@ -140,15 +224,13 @@ class Printer {
 		return () => {
 			navigator.usb.removeEventListener('disconnect', onDisconnect);
 			navigator.usb.removeEventListener('connect', onConnect);
-			window.removeEventListener('pagehide', onPageHide);
-			this.#stopPolling();
-			void this.#client?.close().catch(() => {});
+			stop();
 		};
 	}
 
-	/** Must be called from a click: shows the browser's device chooser. */
+	/** Must be called from a click: shows the browser's USB device chooser. */
 	async connect(): Promise<void> {
-		if (this.connection !== 'disconnected' || !this.supported) return;
+		if (this.connection !== 'disconnected' || !this.usbSupported) return;
 		this.message = null;
 
 		let device: USBDevice;
@@ -164,7 +246,145 @@ class Printer {
 		await this.#open(device, false);
 	}
 
-	/** Release the USB interface so another program can use the printer. */
+	/**
+	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
+	 * its service lookup lands on the printer's Apple accessory channel), first try the
+	 * printer's serial port directly, with the address in `bluetoothMac`. If the port does not
+	 * open, or the printer does not answer through it, fall back to the Pocket Print bridge on
+	 * this computer, which finds the printer from its pairing. `bridgeHelp` asks the user to
+	 * start the bridge only when it was needed and is not running.
+	 *
+	 * Must be called from a click: the direct route may show the browser's port chooser.
+	 */
+	async connectBluetooth(): Promise<void> {
+		if (this.connection !== 'disconnected') return;
+		this.cancelBluetoothChoice();
+		this.message = null;
+		this.bridgeHelp = false;
+
+		let directFailure: string | null = null;
+		if (this.directBluetooth) {
+			const mac = normalizeMac(this.bluetoothMac);
+			if (!mac) {
+				this.message =
+					"Enter the printer's Bluetooth address first: six pairs of hex digits, like 12:34:56:78:9A:BC.";
+				return;
+			}
+			let port: SerialPortLike;
+			try {
+				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());
+			} catch (error) {
+				// NotFoundError = the chooser was closed without picking a port. Not an error.
+				if (!(error instanceof DOMException && error.name === 'NotFoundError')) {
+					this.message = describe(error);
+				}
+				return;
+			}
+			// A USB printer may have connected while the chooser was open. The port is not open yet.
+			if (this.connection !== 'disconnected') return;
+
+			this.connection = 'connecting';
+			this.link = 'bluetooth';
+			try {
+				const transport = await WebSerialTransport.open(port, mac);
+				await this.#attach(transport, bluetoothWireFormat(mac));
+				this.bluetoothMac = mac;
+				saveMac(mac);
+				return;
+			} catch (error) {
+				directFailure = describeConnectFailure(error, 'bluetooth');
+				this.#record({
+					at: Date.now(),
+					dir: 'note',
+					text: `direct Bluetooth (Web Serial) did not work: ${directFailure} Trying the bridge.`
+				});
+			}
+		}
+
+		if (!this.bridgeSupported) {
+			this.connection = 'disconnected';
+			this.link = null;
+			this.message = directFailure;
+			return;
+		}
+		await this.#connectThroughBridge(directFailure);
+	}
+
+	/** After `connectBluetooth` offered several printers: connect to this one. */
+	async chooseBluetoothPrinter(printer: PairedPrinter): Promise<void> {
+		const session = this.#bridge;
+		this.#bridge = null;
+		this.bluetoothChoices = null;
+		if (!session || this.connection !== 'disconnected') {
+			session?.close();
+			return;
+		}
+		this.message = null;
+		this.connection = 'connecting';
+		this.link = 'bluetooth';
+		try {
+			await this.#openThroughBridge(session, printer);
+		} catch (error) {
+			session.close();
+			this.connection = 'disconnected';
+			this.link = null;
+			this.message = describeConnectFailure(error, 'bluetooth');
+		}
+	}
+
+	cancelBluetoothChoice(): void {
+		this.#bridge?.close();
+		this.#bridge = null;
+		this.bluetoothChoices = null;
+	}
+
+	async #connectThroughBridge(directFailure: string | null): Promise<void> {
+		this.connection = 'connecting';
+		this.link = 'bluetooth';
+		let session: BridgeSession;
+		try {
+			session = await BridgeSession.connect();
+		} catch {
+			// Not running (or the browser blocked it): now, and only now, explain the bridge.
+			this.connection = 'disconnected';
+			this.link = null;
+			this.bridgeHelp = true;
+			this.message = directFailure ? `Could not connect directly. ${directFailure}` : null;
+			return;
+		}
+		try {
+			const printers = await session.list();
+			if (printers.length === 0) {
+				throw new PrinterError(
+					'transport',
+					'No paired photo printer found. Pair the printer with this computer in its Bluetooth settings, then try again.'
+				);
+			}
+			if (printers.length > 1) {
+				this.#bridge = session;
+				this.bluetoothChoices = printers;
+				this.connection = 'disconnected';
+				this.link = null;
+				return;
+			}
+			await this.#openThroughBridge(session, printers[0]);
+		} catch (error) {
+			session.close();
+			this.connection = 'disconnected';
+			this.link = null;
+			this.message = describeConnectFailure(error, 'bluetooth');
+		}
+	}
+
+	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
+		const transport = await session.open(printer.address);
+		await this.#attach(transport, bluetoothWireFormat(printer.address));
+		// From the pairing, so it is right: the direct route can use it next time.
+		this.bluetoothMac = printer.address;
+		saveMac(printer.address);
+	}
+
+	/** Close the connection (USB: release the interface so another program can use it). */
 	async disconnect(): Promise<void> {
 		await this.#client?.close().catch(() => {});
 	}
@@ -262,26 +482,47 @@ class Printer {
 	async #open(device: USBDevice, automatic: boolean): Promise<void> {
 		if (this.connection !== 'disconnected') return;
 		this.connection = 'connecting';
+		this.link = 'usb';
 		this.message = null;
 		try {
-			await this.#attach(await WebUsbTransport.open(device), device);
+			await this.#attach(await WebUsbTransport.open(device));
+			this.#device = device;
 		} catch (error) {
 			this.connection = 'disconnected';
-			const reason = describeConnectFailure(error);
+			this.link = null;
+			const reason = describeConnectFailure(error, 'usb');
 			this.message = automatic ? `Found the printer but could not connect. ${reason}` : reason;
 		}
 	}
 
-	async #attach(transport: Transport, device: USBDevice): Promise<void> {
-		const client = new PrinterClient(transport, { log: (entry) => this.#record(entry) });
+	/** Talk to the printer through `transport`; USB unless `wire` says otherwise. */
+	async #attach(transport: Transport, wire?: WireFormat): Promise<void> {
+		const client = new PrinterClient(transport, { wire, log: (entry) => this.#record(entry) });
+		const link = client.link;
 		client.onClose = (error) => {
 			if (this.#client === client) {
-				this.#lost(error ? 'The printer was switched off or unplugged.' : null);
+				const lost =
+					link === 'usb'
+						? 'The printer was switched off or unplugged.'
+						: 'The Bluetooth connection to the printer was lost.';
+				this.#lost(error ? lost : null);
 			}
 		};
 		try {
-			const info = await client.getDeviceInfo();
-			const status = await client.getStatus();
+			let info: DeviceInfo | null;
+			let status: MixedStatus;
+			if (link === 'usb') {
+				info = await client.getDeviceInfo();
+				status = await client.getStatus();
+			} else {
+				// mixed_status is the command verified on the Bluetooth path; ask it first, and
+				// read the rest without failing the connection over it.
+				status = await client.getStatus();
+				info = await client.getDeviceInfo().catch((error: unknown) => {
+					if (client.closed) throw error;
+					return null;
+				});
+			}
 			await client.refreshSettings({ maxAgeMs: Infinity });
 			this.info = info;
 			this.status = status;
@@ -292,8 +533,12 @@ class Printer {
 			throw error;
 		}
 		this.#client = client;
-		this.#device = device;
 		this.connection = 'connected';
+		this.bridgeHelp = false;
+		if (link === 'usb' && !this.bluetoothMac) {
+			// Very likely the Bluetooth address too; only a suggestion, shown in the field.
+			this.bluetoothMac = normalizeMac(String(this.info?.mac ?? '')) ?? '';
+		}
 		this.#startPolling();
 	}
 
@@ -301,6 +546,7 @@ class Printer {
 		this.#stopPolling();
 		this.#client = null;
 		this.#device = null;
+		this.link = null;
 		this.connection = 'disconnected';
 		this.info = null;
 		this.status = null;

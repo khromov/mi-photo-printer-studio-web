@@ -1,0 +1,43 @@
+{
+	"name": "pocket-print-bridge",
+	"version": "0.1.0",
+	"description": "Local Bluetooth bridge for Pocket Print for Xiaomi: lets the web app reach a Xiaomi Portable Photo Printer 1S over Classic Bluetooth.",
+	"type": "module",
+	"bin": {
+		"pocket-print-bridge": "dist/cli.js"
+	},
+	"files": [
+		"dist"
+	],
+	"engines": {
+		"node": ">=20"
+	},
+	"os": [
+		"darwin",
+		"linux",
+		"win32"
+	],
+	"scripts": {
+		"build": "node build.mjs",
+		"start": "node build.mjs && node dist/cli.js",
+		"check": "tsc -p tsconfig.json",
+		"prepack": "node build.mjs"
+	},
+	"keywords": [
+		"xiaomi",
+		"photo-printer",
+		"bluetooth",
+		"rfcomm"
+	],
+	"homepage": "https://github.com/khromov/mi-photo-printer-studio-web/tree/main/bridge#readme",
+	"bugs": "https://github.com/khromov/mi-photo-printer-studio-web/issues",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/khromov/mi-photo-printer-studio-web.git",
+		"directory": "bridge"
+	},
+	"license": "MIT",
+	"devDependencies": {
+		"@types/node": "^24.19.5"
+	}
+}

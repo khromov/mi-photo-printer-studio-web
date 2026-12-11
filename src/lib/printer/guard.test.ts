@@ -1,13 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { JOB } from './config';
+import { bluetoothWireFormat } from './bluetooth';
+import { BLUETOOTH, JOB } from './config';
 import {
 	DENIED_METHODS,
 	DENYLIST,
 	FIRMWARE_JOB_TYPE,
 	assertNotDenylisted,
-	assertSafeFrame
+	assertSafeFrame,
+	assertSafeLegacyFrames
 } from './guard';
+import {
+	CHANNEL,
+	ENCODING,
+	ENCRYPTION,
+	INTERACTIVE,
+	buildLegacyFileFrames,
+	buildLegacyJsonFrame,
+	deriveLegacyKey,
+	encodeFrame,
+	legacyRc4,
+	type FrameFields
+} from './hannto';
 import { encodeDataPacket, encodeJsonCommand } from './protocol';
+import { TEST_BLUETOOTH_MAC } from './test-utils';
 
 const text = (value: string) => new TextEncoder().encode(value);
 const forbidden = expect.objectContaining({ code: 'forbidden' });
@@ -146,6 +161,131 @@ describe('transport denylist', () => {
 		];
 		for (const [method, params] of later) {
 			expect(() => assertSafeFrame(encodeJsonCommand(method, params, 1))).not.toThrow();
+		}
+	});
+});
+
+describe('Bluetooth floor (legacy frames)', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const json = (method: string, params: unknown, id = 1) =>
+		buildLegacyJsonFrame(JSON.stringify({ method, params, id }), key);
+	const frame = (fields: Partial<FrameFields> & { plain?: string }) => {
+		const { plain = '{"method":"mixed_status","params":{},"id":1}', ...rest } = fields;
+		return encodeFrame({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.json,
+			arcMsgSn: 0,
+			msgSn: 1,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.legacyRc4,
+			split: false,
+			body: legacyRc4(key, text(plain)),
+			...rest
+		});
+	};
+
+	it('lets the allowlisted commands and image frames through, alone or batched', () => {
+		const wire = bluetoothWireFormat(TEST_BLUETOOTH_MAC);
+		for (const [method, params] of [
+			['mixed_status', {}],
+			['get_prop', ['device_info']],
+			['print_job', { ...JOB, channel: BLUETOOTH.printJobChannel, file_size: 1000 }],
+			['job_info', [7]]
+		] as const) {
+			expect(() => assertSafeLegacyFrames(wire.command(method, params, 9), key)).not.toThrow();
+		}
+		for (const write of wire.imageWrites(7, new Uint8Array(5000))) {
+			expect(() => assertSafeLegacyFrames(write.bytes, key)).not.toThrow();
+		}
+	});
+
+	it('applies the denylist and the job_type rule to the decrypted command', () => {
+		for (const method of DENIED_METHODS) {
+			expect(() => assertSafeLegacyFrames(json(method, {}), key)).toThrowError(forbidden);
+		}
+		expect(() =>
+			assertSafeLegacyFrames(json('print_job', { ...JOB, job_type: FIRMWARE_JOB_TYPE, file_size: 1 }), key)
+		).toThrowError(forbidden);
+		expect(() => assertSafeLegacyFrames(json('set_prop', ['ota', 1]), key)).toThrowError(forbidden);
+	});
+
+	it('refuses commands that are not one-line JSON objects with a method and an id', () => {
+		for (const plain of ['help', 'bt reset', '[1,2]', '{"params":{},"id":1}', '{"method":"mixed_status"}', '{"method":"a",\n"id":1}']) {
+			expect(() => assertSafeLegacyFrames(frame({ plain }), key), plain).toThrowError(forbidden);
+		}
+	});
+
+	it('refuses a command encrypted for another printer (it would not decrypt)', () => {
+		const other = deriveLegacyKey('02:11:22:33:44:55');
+		const foreign = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', other);
+		expect(() => assertSafeLegacyFrames(foreign, key)).toThrowError(forbidden);
+	});
+
+	it('only sends legacy type 2, requests, on channels 1 and 2', () => {
+		for (const fields of [
+			{ encryption: ENCRYPTION.none },
+			{ encryption: 5 }, // AES-ECB: the registration-gated path
+			{ channel: 255 }, // DH handshake
+			{ channel: 3 },
+			{ channel: 4 },
+			{ channel: 0 },
+			{ interactive: INTERACTIVE.response },
+			{ interactive: 16 },
+			{ encoding: ENCODING.file },
+			{ split: true },
+			{ packageTotal: 2 },
+			{ arcMsgSn: 5 }
+		] as const) {
+			expect(() => assertSafeLegacyFrames(frame(fields), key), JSON.stringify(fields)).toThrowError(forbidden);
+		}
+	});
+
+	it('checks image frames: split flag, package numbers, body size', () => {
+		const file = (fields: Partial<FrameFields>) =>
+			frame({
+				channel: CHANNEL.file,
+				encoding: ENCODING.file,
+				split: true,
+				packageTotal: 3,
+				packageNumber: 1,
+				body: legacyRc4(key, new Uint8Array(100)),
+				...fields
+			});
+		expect(() => assertSafeLegacyFrames(file({}), key)).not.toThrow();
+		for (const fields of [
+			{ split: false },
+			{ packageNumber: 0 },
+			{ packageNumber: 4 },
+			{ body: new Uint8Array(4) },
+			{ body: new Uint8Array(BLUETOOTH.fileChunkSize + 5) }
+		]) {
+			expect(() => assertSafeLegacyFrames(file(fields), key)).toThrowError(forbidden);
+		}
+		expect(buildLegacyFileFrames(1, new Uint8Array(2000), key).every((bytes) => {
+			assertSafeLegacyFrames(bytes, key);
+			return true;
+		})).toBe(true);
+	});
+
+	it('refuses malformed bytes, leftovers, reserved bits and USB text', () => {
+		const good = json('mixed_status', {});
+		const badSum = good.slice();
+		badSum[badSum.length - 2] ^= 1;
+		const reserved = good.slice();
+		reserved[2] = 1;
+		reserved[reserved.length - 2] = (reserved[reserved.length - 2] + 1) & 0xff;
+		for (const bytes of [
+			new Uint8Array(0),
+			badSum,
+			reserved,
+			good.subarray(0, 30),
+			new Uint8Array([...good, 0x00]),
+			encodeJsonCommand('mixed_status', {}, 1),
+			text('help\n')
+		]) {
+			expect(() => assertSafeLegacyFrames(bytes, key)).toThrowError(forbidden);
 		}
 	});
 });
