@@ -191,6 +191,13 @@
 		{#if printer.bridgeHelp}
 			<div class="bridge-help" role="status">
 				<p><strong>Bluetooth needs the Pocket Print bridge on this computer.</strong></p>
+				<p class="tip">
+					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+						<circle cx="8" cy="8" r="6.75" stroke="currentColor" stroke-width="1.5" />
+						<path d="M8 7.25v4M8 4.75v.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+					</svg>
+					Want to connect without a bridge? Use Chrome on Android!
+				</p>
 				<ol>
 					<li>Pair the printer with this computer in its Bluetooth settings.</li>
 					<li>Run <code>{BRIDGE_COMMAND}</code> in a terminal and keep it open.</li>
@@ -376,6 +383,23 @@
 		border-radius: 12px;
 		background: var(--well);
 		font-size: 14px;
+	}
+
+	.tip {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin: 8px 0 0;
+		padding: 7px 10px;
+		border: 1px solid var(--line);
+		border-radius: 10px;
+		background: var(--key);
+		font-size: 13px;
+	}
+
+	.tip svg {
+		flex: none;
+		color: var(--ink-soft);
 	}
 
 	.bridge-help ol {
