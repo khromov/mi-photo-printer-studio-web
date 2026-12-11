@@ -17,7 +17,8 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 
 **Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. If
 the browser can't reach the printer by itself (on a Mac it never can), the app asks you to run
-the small Pocket Print bridge, `npx pocket-print-bridge`, and keep it open while you print.
+the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and keep it open while you
+print.
 
 ## How to use it
 

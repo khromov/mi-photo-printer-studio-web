@@ -198,7 +198,7 @@ opens it, but the link closes before the printer answers `mixed_status`. Channel
    reports the paired printers with their addresses, so on macOS nothing is typed.
 3. Only if the bridge was needed and is not running, the panel explains how to start it.
 
-**The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge`, for now
+**The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge@latest`, or
 `npm run bridge` from this repository) is a dependency-free Node CLI with a WebSocket server on
 `127.0.0.1:47320/v1` and a small per-OS helper that opens RFCOMM **by channel number**:
 a Swift binary on macOS (IOBluetooth), Python's standard library on Linux (BlueZ sockets),

@@ -4,7 +4,7 @@ Lets [Pocket Print for Xiaomi](https://khromov.github.io/mi-photo-printer-studio
 Xiaomi Portable Photo Printer 1S over Bluetooth when the browser can't do it alone.
 
 ```sh
-npx pocket-print-bridge
+npx pocket-print-bridge@latest
 ```
 
 Pair the printer with your computer first (your system's Bluetooth settings), keep the bridge

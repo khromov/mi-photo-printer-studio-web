@@ -6,8 +6,11 @@
 	import { printer } from '../state/printer.svelte';
 
 	const ISSUES_URL = 'https://github.com/khromov/mi-photo-printer-studio-web/issues';
-	/** How to start the Bluetooth bridge: from this repository while developing, else from npm. */
-	const BRIDGE_COMMAND = dev ? 'npm run bridge' : `npx ${BRIDGE.name}`;
+	/**
+	 * How to start the Bluetooth bridge: from this repository while developing, else from npm.
+	 * `@latest`, or npx may keep running an older copy from its cache.
+	 */
+	const BRIDGE_COMMAND = dev ? 'npm run bridge' : `npx ${BRIDGE.name}@latest`;
 
 	type Led = 'off' | 'on' | 'blink' | 'fault';
 

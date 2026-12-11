@@ -1,7 +1,7 @@
 /**
  * pocket-print-bridge: run the local Bluetooth bridge for Pocket Print for Xiaomi.
  *
- *   npx pocket-print-bridge [--port 47320] [--allow-origin https://example.org]...
+ *   npx pocket-print-bridge@latest [--port 47320] [--allow-origin https://example.org]...
  */
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
 import { nativePlatform } from './platform';
