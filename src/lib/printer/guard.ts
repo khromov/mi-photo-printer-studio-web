@@ -110,6 +110,11 @@ function assertSafeJsonCommand(bytes: Uint8Array, what: string): void {
 	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
 		refuse(`a ${what} that is not a JSON object`);
 	}
+	// Only the exact text JSON.stringify makes, which is all the app ever sends. JSON.parse
+	// keeps the last of two equal keys and the printer's parser may take the first, so
+	// `"job_type":100,"job_type":0` would otherwise pass as 0; escapes and spacing that could
+	// hide a denylisted word are refused the same way.
+	if (JSON.stringify(parsed) !== json) refuse(`a ${what} that is not in canonical JSON form`);
 	const { method, params, id } = parsed as Record<string, unknown>;
 	if (typeof method !== 'string' || method === '') refuse('a command without a method');
 	if (typeof id !== 'number' || !Number.isInteger(id)) refuse('a command without a numeric id');
