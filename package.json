@@ -2,6 +2,7 @@
 	"name": "mi-photo-printer-studio-web",
 	"version": "0.0.1",
 	"private": true,
+	"homepage": "https://khromov.github.io/mi-photo-printer-studio-web/",
 	"type": "module",
 	"imports": {
 		"#lib": "./src/lib/index.js",
