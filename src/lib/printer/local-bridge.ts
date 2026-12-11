@@ -87,7 +87,9 @@ export class BridgeSession {
 		}
 		const session = new BridgeSession(ws, options);
 		return session
-			.#wait(['hello', 'closed', 'error'], options.helloTimeoutMs ?? 4000, BRIDGE_NOT_RUNNING)
+			// Generous: a bridge that is not running fails at once, but the browser may first ask
+			// the user whether this site may reach the computer's local network.
+			.#wait(['hello', 'closed', 'error'], options.helloTimeoutMs ?? 30000, BRIDGE_NOT_RUNNING)
 			.then((event) => {
 				if (event.type !== 'hello') throw new PrinterError('transport', BRIDGE_NOT_RUNNING, event);
 				session.#version = event.version;

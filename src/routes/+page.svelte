@@ -59,7 +59,7 @@
 
 	function chosen(event: Event & { currentTarget: HTMLInputElement }) {
 		const file = event.currentTarget.files?.[0];
-		if (file) void editor.load(file, file.name);
+		if (file && !printer.jobActive) void editor.load(file, file.name);
 		event.currentTarget.value = '';
 	}
 

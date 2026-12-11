@@ -226,16 +226,32 @@ export async function decodeImage(file: Blob): Promise<LoadedImage> {
 	const scale = workingScale(full);
 	if (scale >= 1) return { bitmap: full, width: full.width, height: full.height, ...original };
 
-	const bitmap = await createImageBitmap(full, {
-		resizeWidth: Math.round(full.width * scale),
-		resizeHeight: Math.round(full.height * scale),
-		resizeQuality: 'high'
-	});
-	full.close();
-	return { bitmap, width: bitmap.width, height: bitmap.height, ...original };
+	try {
+		const bitmap = await createImageBitmap(full, {
+			resizeWidth: Math.round(full.width * scale),
+			resizeHeight: Math.round(full.height * scale),
+			resizeQuality: 'high'
+		});
+		return { bitmap, width: bitmap.width, height: bitmap.height, ...original };
+	} finally {
+		full.close();
+	}
 }
 
 type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+/**
+ * The whole canvas pixels the photo covers, inside its frame; null if it covers none. The
+ * paper around it (Fit and Inset) is outside, so colour changes leave that white.
+ */
+export function photoPixels(placement: Placement, out: Size = OUTPUT): Rect | null {
+	const { frame } = placement;
+	const x0 = Math.max(0, Math.floor(Math.max(frame.x, placement.x)));
+	const y0 = Math.max(0, Math.floor(Math.max(frame.y, placement.y)));
+	const x1 = Math.min(out.width, Math.ceil(Math.min(frame.x + frame.width, placement.x + placement.width)));
+	const y1 = Math.min(out.height, Math.ceil(Math.min(frame.y + frame.height, placement.y + placement.height)));
+	return x1 > x0 && y1 > y0 ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } : null;
+}
 
 /** Draw the print, at output size, onto a canvas of exactly OUTPUT.width × OUTPUT.height. */
 export function renderPrint(
@@ -265,10 +281,12 @@ export function renderPrint(
 	ctx.drawImage(image.bitmap, -w / 2, -h / 2, w, h);
 	ctx.restore();
 
-	if (!isIdentityColour(colour) || COLOUR.hook) {
-		const pixels = ctx.getImageData(0, 0, width, height);
-		applyColour(pixels.data, width, height, colour);
-		ctx.putImageData(pixels, 0, 0);
+	// Only the photo: warmth would otherwise tint the white paper of Fit and Inset.
+	const area = photoPixels(placement);
+	if (area && (!isIdentityColour(colour) || COLOUR.hook)) {
+		const pixels = ctx.getImageData(area.x, area.y, area.width, area.height);
+		applyColour(pixels.data, area.width, area.height, colour);
+		ctx.putImageData(pixels, area.x, area.y);
 	}
 }
 

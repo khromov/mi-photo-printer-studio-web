@@ -147,6 +147,21 @@ describe('PrinterClient over Bluetooth', () => {
 		expect(log.some((entry) => entry.dir === 'note' && /unreadable frame/.test(entry.text))).toBe(true);
 	});
 
+	it('fails the job with the error the printer reports between two job_info polls', async () => {
+		const { printer, client } = setup({ jobStates: ['printing'] });
+		let injected = false;
+		const result = client.print(jpeg(3000), (progress) => {
+			if (progress.phase === 'printing' && !injected) {
+				injected = true;
+				// Lands in the pause between polls, where it used to be dropped as late data.
+				printer.inject(
+					printer.bluetoothFrame('{"method":"event.rpt_err","params":{"code":-8005,"message":"transfer error"}}')
+				);
+			}
+		});
+		await expect(result).rejects.toMatchObject({ code: 'job-failed', message: expect.stringMatching(/while printing/) });
+	});
+
 	it('times out on silence', async () => {
 		const { client } = setup({ silentMethods: ['mixed_status'] });
 		await expect(client.getStatus()).rejects.toMatchObject({ code: 'timeout' });

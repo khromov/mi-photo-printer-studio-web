@@ -18,6 +18,7 @@ import {
 	normaliseTurns,
 	panBy,
 	pannableAxes,
+	photoPixels,
 	safeAreaRect,
 	turnedSize,
 	type Framing
@@ -112,6 +113,26 @@ describe('framing', () => {
 		expect(p.slackY).toBeCloseTo(104.33, 2);
 		expect(p.y).toBeCloseTo(52.17, 2);
 		expect(p.x).toBe(0);
+	});
+
+	it('colour changes cover the photo only, never the white paper around it', () => {
+		const photo = { width: 3024, height: 4032 };
+		// Fit: 626 x 834.67 at y 52.17; the bands above and below stay paper.
+		expect(photoPixels(computePlacement(photo, framing({ mode: 'fit' }), SMALL), SMALL)).toEqual({
+			x: 0,
+			y: 52,
+			width: 626,
+			height: 835
+		});
+		// Inset: the photo overflows its frame sideways; only the frame is the photo.
+		expect(photoPixels(computePlacement(photo, framing({ mode: 'inset' }), SDK), SDK)).toEqual({
+			x: 20,
+			y: 15,
+			width: 1000,
+			height: 1530
+		});
+		// Fill: everything.
+		expect(photoPixels(computePlacement(photo, framing(), SDK), SDK)).toEqual({ x: 0, y: 0, width: SDK.width, height: SDK.height });
 	});
 
 	it('inset covers the safe area only, like the official collage inset', () => {

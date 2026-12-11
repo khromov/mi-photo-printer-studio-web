@@ -157,6 +157,9 @@ export class WebUsbTransport implements Transport {
 		if (this.#ended) return;
 		this.#ended = true;
 		this.#onClose?.(error);
+		// The reader failed but the device may still be attached: release the interface, or
+		// this tab keeps it claimed and no other program can use the printer.
+		if (error && !this.#closing) void this.close();
 	}
 }
 

@@ -189,8 +189,12 @@ export class Printer {
 		this.bluetoothSupported = isWebSerialSupported();
 		const nav = navigator as Navigator & { userAgentData?: { platform?: string; mobile?: boolean } };
 		const platform = nav.userAgentData?.platform ?? navigator.platform ?? '';
-		// The bridge is a desktop program: phones and tablets never fall back to it.
-		const mobile = nav.userAgentData?.mobile ?? /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+		// The bridge is a desktop program: phones and tablets never fall back to it. iPadOS
+		// Safari says "Macintosh" by default; a touch screen gives it away.
+		const mobile =
+			nav.userAgentData?.mobile ??
+			(/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+				(/mac/i.test(platform) && navigator.maxTouchPoints > 1));
 		this.isMac = /mac/i.test(platform) && !mobile;
 		this.bridgeSupported = typeof WebSocket !== 'undefined' && !mobile;
 		this.bluetoothMac ||= loadMac();
@@ -251,10 +255,11 @@ export class Printer {
 	/**
 	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
 	 * its service lookup lands on the printer's Apple accessory channel), first try the
-	 * printer's serial port directly, with the address in `bluetoothMac`. If the port does not
-	 * open, or the printer does not answer through it, fall back to the Pocket Print bridge on
-	 * this computer, which finds the printer from its pairing. `bridgeHelp` asks the user to
-	 * start the bridge only when it was needed and is not running.
+	 * printer's serial port directly, with the address in `bluetoothMac`. If there is no
+	 * address, the chooser is closed without a port, the port does not open, or the printer
+	 * does not answer through it, fall back to the Pocket Print bridge on this computer, which
+	 * finds the printer from its pairing. `bridgeHelp` asks the user to start the bridge only
+	 * when it was needed and is not running.
 	 *
 	 * Must be called from a click: the direct route may show the browser's port chooser.
 	 */
@@ -268,6 +273,13 @@ export class Printer {
 		if (this.directBluetooth) {
 			const mac = normalizeMac(this.bluetoothMac);
 			if (!mac) {
+				// No address to check the port's frames with. The bridge knows it from the pairing.
+				if (this.bridgeSupported) {
+					await this.#connectThroughBridge(
+						"Enter the printer's Bluetooth address to connect directly, or start the Pocket Print bridge."
+					);
+					return;
+				}
 				this.message =
 					"Enter the printer's Bluetooth address first: six pairs of hex digits, like 12:34:56:78:9A:BC.";
 				return;
@@ -276,9 +288,12 @@ export class Printer {
 			try {
 				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());
 			} catch (error) {
-				// NotFoundError = the chooser was closed without picking a port. Not an error.
+				// NotFoundError = the chooser was closed without picking a port. Not an error,
+				// but the printer may not have been in the list: the bridge can still reach it.
 				if (!(error instanceof DOMException && error.name === 'NotFoundError')) {
 					this.message = describe(error);
+				} else if (this.bridgeSupported && this.connection === 'disconnected') {
+					await this.#connectThroughBridge(null);
 				}
 				return;
 			}
@@ -316,7 +331,7 @@ export class Printer {
 			this.message = directFailure;
 			return;
 		}
-		await this.#connectThroughBridge(directFailure);
+		await this.#connectThroughBridge(directFailure ? `Could not connect directly. ${directFailure}` : null);
 	}
 
 	/** After `connectBluetooth` offered several printers: connect to this one. */
@@ -347,7 +362,8 @@ export class Printer {
 		this.bluetoothChoices = null;
 	}
 
-	async #connectThroughBridge(directFailure: string | null): Promise<void> {
+	/** `notRunning`: what to say, besides the bridge instructions, if the bridge is not running. */
+	async #connectThroughBridge(notRunning: string | null): Promise<void> {
 		this.connection = 'connecting';
 		this.link = 'bluetooth';
 		let session: BridgeSession;
@@ -358,7 +374,7 @@ export class Printer {
 			this.connection = 'disconnected';
 			this.link = null;
 			this.bridgeHelp = true;
-			this.message = directFailure ? `Could not connect directly. ${directFailure}` : null;
+			this.message = notRunning;
 			return;
 		}
 		try {
@@ -539,6 +555,8 @@ export class Printer {
 				});
 			}
 			await client.refreshSettings({ maxAgeMs: Infinity });
+			// onClose ignores a client that is not this.#client yet: check by hand.
+			if (client.closed) throw new PrinterError('closed', 'The printer disconnected while connecting.');
 			this.info = info;
 			this.status = status;
 			this.settings = client.settingValues();
@@ -550,6 +568,8 @@ export class Printer {
 		this.#client = client;
 		this.connection = 'connected';
 		this.bridgeHelp = false;
+		// Connected some other way (USB plugged in, say) while a Bluetooth pick was open.
+		this.cancelBluetoothChoice();
 		if (link === 'usb' && !this.bluetoothMac) {
 			// Very likely the Bluetooth address too; only a suggestion, shown in the field.
 			this.bluetoothMac = normalizeMac(String(this.info?.mac ?? '')) ?? '';

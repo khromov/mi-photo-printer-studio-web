@@ -9,7 +9,8 @@
  *   image    file frames on channel 2 (RC4(job id + 892 bytes) each, split flag, packages
  *            1..N), a few per write, acknowledged by nothing; then `job_info` polling as on USB
  *
- * Verified on a real 1S (macOS, through the bridge): status, device info, and printing a photo.
+ * Verified on a real 1S (macOS through the bridge, and Chrome on Android over Web Serial):
+ * status, device info, and printing a photo.
  * The file frames, `print_job` channel and pacing follow Hannto's SDK and the official plugin,
  * and live in config.ts (BLUETOOTH).
  */
