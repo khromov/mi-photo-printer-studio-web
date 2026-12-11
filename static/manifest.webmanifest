@@ -1,7 +1,7 @@
 {
 	"id": "./",
 	"name": "Pocket Print for Xiaomi",
-	"short_name": "Pocket Print",
+	"short_name": "Pocket Print for Xiaomi",
 	"description": "Print photos on a Xiaomi Portable Photo Printer 1S straight from the browser, over USB or Bluetooth. Unofficial.",
 	"start_url": "./",
 	"scope": "./",
