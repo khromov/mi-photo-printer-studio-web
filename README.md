@@ -7,7 +7,7 @@ account, and your photo never leaves your computer.
 
 Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 
-![Pocket Print for Xiaomi with a photo loaded and the printer connected](docs/screenshots/app.jpg)
+![Pocket Print for Xiaomi with a photo loaded, ready to connect the printer](docs/screenshots/app.jpg)
 
 ## What you need
 
@@ -23,11 +23,6 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 3. **Pick a photo**: drop it on the sheet or click to choose one. Drag it to adjust the crop,
    or switch between Fill, Inset and Fit.
 4. Press **Print** and keep the tab open until it's done. A print takes about a minute.
-
-Just looking? Try the [demo](https://khromov.github.io/mi-photo-printer-studio-web/?demo), which
-simulates a printer.
-
-![A print in progress](docs/screenshots/printing.jpg)
 
 ## Tips
 

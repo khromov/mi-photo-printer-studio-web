@@ -1,9 +1,9 @@
 /**
- * A simulated printer that speaks the verified protocol and never touches USB.
+ * Test-only: a fake printer transport for the unit tests. App code must not import this file.
  *
- * It replays the replies captured from a real 1S, stays silent for methods it does not know
- * (exactly like the firmware), and records everything written to it. Used by the unit tests
- * and by the app's `?demo` mode.
+ * It speaks the verified protocol and never touches USB: it replays the replies captured from a
+ * real 1S, stays silent for methods it does not know (exactly like the firmware), and records
+ * everything written to it.
  *
  * Deliberately not guarded by guard.ts: tests use it to prove that the protocol layer alone
  * never writes a forbidden frame.
@@ -51,7 +51,7 @@ export const SAMPLE_BIG_DATA: Record<string, number> = {
 /** `device_status {}` adds this to the mixed_status fields. The value is made up. */
 export const SAMPLE_TIME_LEFT = 540000;
 
-export interface SimulatedPrinterOptions {
+export interface FakePrinterOptions {
 	deviceInfo?: DeviceInfo;
 	status?: MixedStatus;
 	jobId?: number;
@@ -63,13 +63,12 @@ export interface SimulatedPrinterOptions {
 	trailingNewline?: boolean;
 	/**
 	 * `job_state` values for successive `job_info` polls once all data has arrived; the last
-	 * one repeats. Default: time-based, "printing" for `printMs`, then "finished".
+	 * one repeats. Default: "finished" straight away.
 	 */
 	jobStates?: string[];
-	printMs?: number;
-	/** Methods the simulated firmware does not know: no reply at all. */
+	/** Methods the fake firmware does not know: no reply at all. */
 	silentMethods?: string[];
-	/** Extra methods this simulated firmware answers, mapped to the `result` they return. */
+	/** Extra methods the fake firmware answers, mapped to the `result` they return. */
 	methods?: Record<string, (params: unknown) => unknown>;
 	/** Replace the whole `print_job` reply (minus `id`), e.g. to omit the job_id. */
 	printJobReply?: Record<string, unknown>;
@@ -79,21 +78,20 @@ export interface SimulatedPrinterOptions {
 	silentChunk?: number;
 }
 
-export interface SimCommand {
+export interface FakeCommand {
 	method: string;
 	params: unknown;
 	id: number;
 }
 
-interface SimJob {
+interface FakeJob {
 	id: number;
 	fileSize: number;
 	received: number;
-	doneAt: number | null;
 	polls: number;
 }
 
-export interface SimDataPacket {
+export interface FakeDataPacket {
 	header: string;
 	extLen: number;
 	jobId: number;
@@ -103,13 +101,13 @@ export interface SimDataPacket {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export class SimulatedPrinter implements Transport {
+export class FakePrinter implements Transport {
 	/** Every frame written, byte for byte. */
 	readonly frames: Uint8Array[] = [];
 	/** Parsed "cmd json" frames. */
-	readonly commands: SimCommand[] = [];
+	readonly commands: FakeCommand[] = [];
 	/** Parsed "cmd data" frames. */
-	readonly dataPackets: SimDataPacket[] = [];
+	readonly dataPackets: FakeDataPacket[] = [];
 	/** Frames that are neither: raw text that the real printer's debug shell would read. */
 	readonly rawFrames: string[] = [];
 	closed = false;
@@ -119,12 +117,12 @@ export class SimulatedPrinter implements Transport {
 	status: MixedStatus;
 	readonly deviceInfo: DeviceInfo;
 
-	readonly #options: SimulatedPrinterOptions;
+	readonly #options: FakePrinterOptions;
 	#onData: ((chunk: Uint8Array) => void) | null = null;
 	#onClose: ((error?: Error) => void) | null = null;
-	#job: SimJob | null = null;
+	#job: FakeJob | null = null;
 
-	constructor(options: SimulatedPrinterOptions = {}) {
+	constructor(options: FakePrinterOptions = {}) {
 		this.#options = options;
 		this.silentMethods = new Set(options.silentMethods);
 		this.deviceInfo = options.deviceInfo ?? { ...SAMPLE_DEVICE_INFO };
@@ -149,7 +147,7 @@ export class SimulatedPrinter implements Transport {
 	}
 
 	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
-		if (this.closed) throw new Error('simulated printer is disconnected');
+		if (this.closed) throw new Error('fake printer is disconnected');
 		const frame = data.slice();
 		this.frames.push(frame);
 
@@ -187,9 +185,9 @@ export class SimulatedPrinter implements Transport {
 	}
 
 	#handleJson(text: string): void {
-		let command: SimCommand;
+		let command: FakeCommand;
 		try {
-			command = JSON.parse(text) as SimCommand;
+			command = JSON.parse(text) as FakeCommand;
 		} catch {
 			return;
 		}
@@ -228,7 +226,6 @@ export class SimulatedPrinter implements Transport {
 					id: this.#options.jobId ?? 1,
 					fileSize,
 					received: 0,
-					doneAt: null,
 					polls: 0
 				};
 				// What the real printer reports while busy is not captured; "printing" is a stand-in.
@@ -256,15 +253,13 @@ export class SimulatedPrinter implements Transport {
 		}
 	}
 
-	#jobState(job: SimJob): string {
-		if (job.received < job.fileSize || job.doneAt === null) return 'downloading';
+	#jobState(job: FakeJob): string {
+		if (job.received < job.fileSize) return 'downloading';
 		const scripted = this.#options.jobStates;
-		if (scripted && scripted.length > 0) {
-			const state = scripted[Math.min(job.polls, scripted.length - 1)];
-			job.polls++;
-			return state;
-		}
-		return Date.now() - job.doneAt < (this.#options.printMs ?? 0) ? 'printing' : 'finished';
+		if (!scripted || scripted.length === 0) return 'finished';
+		const state = scripted[Math.min(job.polls, scripted.length - 1)];
+		job.polls++;
+		return state;
 	}
 
 	#handleData(header: string, body: Uint8Array): void {
@@ -285,7 +280,6 @@ export class SimulatedPrinter implements Transport {
 			return;
 		}
 		job.received += payload.length;
-		if (job.received >= job.fileSize) job.doneAt = Date.now();
 		this.#send(`cmd data EXTLEN=${extLen} OK`);
 	}
 

@@ -5,7 +5,6 @@ export * from './guard';
 export * from './image';
 export * from './protocol';
 export * from './settings';
-export * from './sim';
 export * from './transport';
 export * from './types';
 export * from './webusb';

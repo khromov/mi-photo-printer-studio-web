@@ -1,11 +1,11 @@
 /**
  * WebUsbTransport against a mock USBDevice (a plain object; nothing here can reach real USB).
- * The mock's endpoints are wired to the simulated printer, so the last test runs the whole
- * stack: client → guard → transferOut / reader loop on transferIn → client.
+ * The mock's endpoints are wired to the fake printer from test-utils.ts, so the last test runs
+ * the whole stack: client → guard → transferOut / reader loop on transferIn → client.
  */
 import { describe, expect, it, vi } from 'vitest';
 import { encodeJsonCommand, PrinterClient } from './protocol';
-import { SAMPLE_DEVICE_INFO, SAMPLE_STATUS, SimulatedPrinter } from './sim';
+import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS } from './test-utils';
 import { WebUsbTransport } from './webusb';
 
 const text = (value: string) => new TextEncoder().encode(value);
@@ -29,7 +29,7 @@ const CONFIGURATION = {
 };
 
 function mockDevice(options: { configured?: boolean; configuration?: unknown; productId?: number } = {}) {
-	const sim = new SimulatedPrinter();
+	const printer = new FakePrinter();
 	const inbox: Uint8Array[] = [];
 	let pendingRead: { resolve: (r: unknown) => void; reject: (e: Error) => void } | null = null;
 
@@ -40,7 +40,7 @@ function mockDevice(options: { configured?: boolean; configuration?: unknown; pr
 		pendingRead = null;
 		resolve({ status: 'ok', data: new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength) });
 	};
-	sim.start(
+	printer.start(
 		(chunk) => {
 			inbox.push(chunk.slice());
 			deliver();
@@ -76,7 +76,7 @@ function mockDevice(options: { configured?: boolean; configuration?: unknown; pr
 				})
 		),
 		transferOut: vi.fn(async (_endpoint: number, data: Uint8Array<ArrayBuffer>) => {
-			await sim.send(data);
+			await printer.send(data);
 			return { status: 'ok', bytesWritten: data.byteLength };
 		})
 	};
@@ -87,7 +87,7 @@ function mockDevice(options: { configured?: boolean; configuration?: unknown; pr
 		pendingRead = null;
 	};
 
-	return { device, usb: device as unknown as USBDevice, sim, unplug };
+	return { device, usb: device as unknown as USBDevice, printer, unplug };
 }
 
 describe('WebUsbTransport', () => {
@@ -127,7 +127,7 @@ describe('WebUsbTransport', () => {
 	});
 
 	it('writes to OUT 6 and keeps one transferIn(6, 16384) pending in a reader loop', async () => {
-		const { device, usb, sim } = mockDevice();
+		const { device, usb, printer } = mockDevice();
 		const transport = await WebUsbTransport.open(usb);
 		const received: string[] = [];
 		transport.start(
@@ -143,7 +143,7 @@ describe('WebUsbTransport', () => {
 		expect(JSON.parse(received[0])).toEqual({ result: SAMPLE_STATUS, id: 5 });
 		expect(device.transferIn).toHaveBeenCalledTimes(2); // the loop is already waiting again
 
-		sim.inject('unsolicited');
+		printer.inject('unsolicited');
 		await vi.waitFor(() => expect(received).toEqual([received[0], 'unsolicited']));
 		await transport.close();
 	});
@@ -195,7 +195,7 @@ describe('WebUsbTransport', () => {
 	});
 
 	it('carries a whole print through the mock device', async () => {
-		const { device, usb, sim } = mockDevice();
+		const { device, usb, printer } = mockDevice();
 		const client = new PrinterClient(await WebUsbTransport.open(usb), {
 			timing: { pollIntervalMs: 5 }
 		});
@@ -206,8 +206,8 @@ describe('WebUsbTransport', () => {
 		const result = await client.print(jpeg);
 
 		expect(result).toMatchObject({ jobState: 'finished', chunks: 3 });
-		expect(sim.receivedImage.length).toBe(jpeg.length);
-		expect(sim.receivedImage.every((byte, i) => byte === jpeg[i])).toBe(true);
+		expect(printer.receivedImage.length).toBe(jpeg.length);
+		expect(printer.receivedImage.every((byte, i) => byte === jpeg[i])).toBe(true);
 		expect(device.transferOut.mock.calls.every(([endpoint]) => endpoint === 6)).toBe(true);
 		expect(device.transferIn.mock.calls.every(([endpoint, length]) => endpoint === 6 && length === 16384)).toBe(true);
 		await client.close();

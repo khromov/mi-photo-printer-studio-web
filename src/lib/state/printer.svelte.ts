@@ -6,7 +6,6 @@ import { TIMING } from '../printer/config';
 import { PrinterError, isPrinterError } from '../printer/errors';
 import { PrinterClient, isReadyToPrint } from '../printer/protocol';
 import type { SettingValue, SettingValues } from '../printer/settings';
-import { SimulatedPrinter } from '../printer/sim';
 import type { Transport } from '../printer/transport';
 import type { DeviceInfo, MixedStatus, PrintProgress, WireLogEntry } from '../printer/types';
 import {
@@ -82,11 +81,9 @@ function fromProgress(progress: PrintProgress): Partial<JobView> {
 }
 
 class Printer {
-	/** WebUSB is available (or demo mode is on). */
+	/** WebUSB is available. */
 	supported = $state(true);
 	secureContext = $state(true);
-	/** `?demo`: a simulated printer, nothing is sent over USB. */
-	demo = $state(false);
 
 	connection = $state<Connection>('disconnected');
 	info = $state.raw<DeviceInfo | null>(null);
@@ -114,11 +111,9 @@ class Printer {
 
 	/** Call once from the page. Returns a cleanup function. */
 	init(): () => void {
-		this.demo = new URLSearchParams(location.search).has('demo');
 		this.secureContext = window.isSecureContext;
-		this.supported = this.demo || isWebUsbSupported();
-		// Demo mode never touches navigator.usb.
-		if (this.demo || !isWebUsbSupported()) return () => {};
+		this.supported = isWebUsbSupported();
+		if (!this.supported) return () => {};
 
 		const onDisconnect = (event: USBConnectionEvent) => {
 			if (event.device === this.#device) this.#lost('The printer was switched off or unplugged.');
@@ -155,17 +150,6 @@ class Printer {
 	async connect(): Promise<void> {
 		if (this.connection !== 'disconnected' || !this.supported) return;
 		this.message = null;
-
-		if (this.demo) {
-			this.connection = 'connecting';
-			try {
-				await this.#attach(new SimulatedPrinter({ replyDelayMs: 60, printMs: 14000 }), null);
-			} catch (error) {
-				this.connection = 'disconnected';
-				this.message = describeConnectFailure(error);
-			}
-			return;
-		}
 
 		let device: USBDevice;
 		try {
@@ -288,7 +272,7 @@ class Printer {
 		}
 	}
 
-	async #attach(transport: Transport, device: USBDevice | null): Promise<void> {
+	async #attach(transport: Transport, device: USBDevice): Promise<void> {
 		const client = new PrinterClient(transport, { log: (entry) => this.#record(entry) });
 		client.onClose = (error) => {
 			if (this.#client === client) {

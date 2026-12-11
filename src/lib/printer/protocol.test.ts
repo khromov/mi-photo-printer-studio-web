@@ -14,12 +14,12 @@ import {
 import { assertSafeFrame } from './guard';
 import { SETTINGS, type SettingEntry } from './settings';
 import {
+	FakePrinter,
 	SAMPLE_BIG_DATA,
 	SAMPLE_DEVICE_INFO,
 	SAMPLE_STATUS,
-	SAMPLE_TIME_LEFT,
-	SimulatedPrinter
-} from './sim';
+	SAMPLE_TIME_LEFT
+} from './test-utils';
 import type { PrintProgress } from './types';
 
 const ascii = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
@@ -41,13 +41,13 @@ async function after<T>(ms: number, promise: Promise<T>): Promise<T> {
 	return promise;
 }
 
-function connect(options: ConstructorParameters<typeof SimulatedPrinter>[0] = {}, firstId = 1) {
-	const sim = new SimulatedPrinter(options);
-	const client = new PrinterClient(sim, { firstId });
-	return { sim, client };
+function connect(options: ConstructorParameters<typeof FakePrinter>[0] = {}, firstId = 1) {
+	const printer = new FakePrinter(options);
+	const client = new PrinterClient(printer, { firstId });
+	return { printer, client };
 }
 
-const methods = (sim: SimulatedPrinter) => sim.commands.map((command) => command.method);
+const methods = (printer: FakePrinter) => printer.commands.map((command) => command.method);
 
 beforeEach(() => {
 	vi.useFakeTimers();
@@ -131,14 +131,14 @@ describe('findJsonReply', () => {
 
 describe('requests', () => {
 	it('reads device_info and mixed_status with exactly the verified commands', async () => {
-		const { sim, client } = connect();
+		const { printer, client } = connect();
 		const info = await after(1, client.getDeviceInfo());
 		const status = await after(1, client.getStatus());
 
 		expect(info).toEqual(SAMPLE_DEVICE_INFO);
 		expect(status).toEqual(SAMPLE_STATUS);
 		expect(status['battery-level']).toBe(67);
-		expect(sim.frames.map(ascii)).toEqual([
+		expect(printer.frames.map(ascii)).toEqual([
 			'cmd json\n{"method":"get_prop","params":["device_info"],"id":1}',
 			'cmd json\n{"method":"mixed_status","params":{},"id":2}'
 		]);
@@ -153,7 +153,7 @@ describe('requests', () => {
 	});
 
 	it('times out when the printer does not know a method (no reply at all)', async () => {
-		const { sim, client } = connect({ silentMethods: ['mixed_status'] });
+		const { printer, client } = connect({ silentMethods: ['mixed_status'] });
 		const request = client.getStatus();
 		request.catch(() => {});
 
@@ -168,44 +168,44 @@ describe('requests', () => {
 
 		await vi.advanceTimersByTimeAsync(1);
 		await expect(request).rejects.toMatchObject({ code: 'timeout' });
-		expect(methods(sim)).toEqual(['mixed_status']);
+		expect(methods(printer)).toEqual(['mixed_status']);
 
 		// The connection stays usable, and the next request is not answered by leftovers.
 		expect(await after(1, client.getDeviceInfo())).toEqual(SAMPLE_DEVICE_INFO);
 	});
 
 	it('ignores a late reply to an earlier request', async () => {
-		const { sim, client } = connect({ silentMethods: ['mixed_status'], replyDelayMs: 20 }, 10);
+		const { printer, client } = connect({ silentMethods: ['mixed_status'], replyDelayMs: 20 }, 10);
 		await expect(after(TIMING.rpcMs, client.getStatus())).rejects.toMatchObject({ code: 'timeout' });
 
-		sim.silentMethods.clear();
+		printer.silentMethods.clear();
 		const next = client.getStatus(); // id 11
 		next.catch(() => {});
 		await vi.advanceTimersByTimeAsync(5); // request 11 is on the wire, its reply is not
-		sim.inject('{"result":{"category":"stale","error":9},"id":10}\n');
+		printer.inject('{"result":{"category":"stale","error":9},"id":10}\n');
 		expect(await after(20, next)).toEqual(SAMPLE_STATUS);
 	});
 
 	it('sends one request at a time', async () => {
-		const { sim, client } = connect({ replyDelayMs: 50 });
+		const { printer, client } = connect({ replyDelayMs: 50 });
 		const all = Promise.all([client.getStatus(), client.getDeviceInfo(), client.getStatus()]);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(methods(sim)).toEqual(['mixed_status']);
+		expect(methods(printer)).toEqual(['mixed_status']);
 		await vi.advanceTimersByTimeAsync(50);
-		expect(methods(sim)).toEqual(['mixed_status', 'get_prop']);
+		expect(methods(printer)).toEqual(['mixed_status', 'get_prop']);
 		await vi.advanceTimersByTimeAsync(50);
-		expect(methods(sim)).toEqual(['mixed_status', 'get_prop', 'mixed_status']);
+		expect(methods(printer)).toEqual(['mixed_status', 'get_prop', 'mixed_status']);
 		await after(50, all);
 	});
 
 	it('fails pending and later requests once the printer is unplugged', async () => {
-		const { sim, client } = connect({ replyDelayMs: 100 });
+		const { printer, client } = connect({ replyDelayMs: 100 });
 		const closed = vi.fn();
 		client.onClose = closed;
 		const pending = client.getStatus();
 		pending.catch(() => {});
 		await vi.advanceTimersByTimeAsync(10);
-		sim.unplug();
+		printer.unplug();
 		await expect(pending).rejects.toMatchObject({ code: 'closed' });
 		await expect(client.getStatus()).rejects.toMatchObject({ code: 'closed' });
 		expect(closed).toHaveBeenCalledTimes(1);
@@ -225,12 +225,12 @@ describe('idle / error pre-check', () => {
 	});
 
 	it('names known error codes in the refusal', async () => {
-		const { sim, client } = connect({ status: { ...SAMPLE_STATUS, error: -7101 } });
+		const { printer, client } = connect({ status: { ...SAMPLE_STATUS, error: -7101 } });
 		await expect(after(10, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
 			code: 'not-ready',
 			message: expect.stringContaining('Out of paper (-7101)')
 		});
-		expect(methods(sim)).toEqual(['mixed_status']);
+		expect(methods(printer)).toEqual(['mixed_status']);
 	});
 
 	it.each([
@@ -238,19 +238,19 @@ describe('idle / error pre-check', () => {
 		['error code', { ...SAMPLE_STATUS, error: 12 }],
 		['missing fields', {}]
 	])('refuses to print with a %s and sends no job', async (_name, status) => {
-		const { sim, client } = connect({ status });
+		const { printer, client } = connect({ status });
 		await expect(after(10, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
 			code: 'not-ready'
 		});
-		expect(methods(sim)).toEqual(['mixed_status']);
-		expect(sim.dataPackets).toHaveLength(0);
+		expect(methods(printer)).toEqual(['mixed_status']);
+		expect(printer.dataPackets).toHaveLength(0);
 	});
 });
 
 describe('print job', () => {
 	it('checks, creates the job, sends every chunk and polls until finished', async () => {
 		const jpeg = fakeJpeg(25000);
-		const { sim, client } = connect({
+		const { printer, client } = connect({
 			jobId: 0x0a0b0c0d,
 			jobStates: ['printing', 'printing', 'finished']
 		});
@@ -263,7 +263,7 @@ describe('print job', () => {
 		expect(result).toMatchObject({ jobId: 0x0a0b0c0d, jobState: 'finished', bytes: 25000, chunks: 3 });
 		expect(result.status).toMatchObject({ category: 'idle', error: 0 });
 
-		expect(methods(sim)).toEqual([
+		expect(methods(printer)).toEqual([
 			'mixed_status',
 			'print_job',
 			'job_info',
@@ -271,7 +271,7 @@ describe('print job', () => {
 			'job_info',
 			'mixed_status'
 		]);
-		expect(sim.commands[1].params).toEqual({
+		expect(printer.commands[1].params).toEqual({
 			job_type: 0,
 			media_size: 5011,
 			media_type: 2010,
@@ -279,22 +279,22 @@ describe('print job', () => {
 			channel: 2,
 			file_size: 25000
 		});
-		expect(sim.commands[1].params).toEqual({ ...JOB, file_size: jpeg.length });
-		expect(sim.commands[2].params).toEqual([0x0a0b0c0d]);
+		expect(printer.commands[1].params).toEqual({ ...JOB, file_size: jpeg.length });
+		expect(printer.commands[2].params).toEqual([0x0a0b0c0d]);
 
 		// Data packets: header, little-endian job id, payload.
-		expect(sim.dataPackets.map((packet) => packet.header)).toEqual([
+		expect(printer.dataPackets.map((packet) => packet.header)).toEqual([
 			'cmd data EXTLEN=10212',
 			'cmd data EXTLEN=10212',
 			'cmd data EXTLEN=4588'
 		]);
-		expect(sim.dataPackets.every((packet) => packet.jobId === 0x0a0b0c0d)).toBe(true);
-		const firstData = sim.frames[2];
+		expect(printer.dataPackets.every((packet) => packet.jobId === 0x0a0b0c0d)).toBe(true);
+		const firstData = printer.frames[2];
 		expect(ascii(firstData.subarray(0, 22))).toBe('cmd data EXTLEN=10212\n');
 		expect([...firstData.subarray(22, 26)]).toEqual([0x0d, 0x0c, 0x0b, 0x0a]);
 		expect([...firstData.subarray(26, 30)]).toEqual([0xff, 0xd8, 0xff, 0xe0]);
 		expect(firstData.length).toBe(22 + 4 + 10208);
-		expect(sameBytes(sim.receivedImage, jpeg)).toBe(true);
+		expect(sameBytes(printer.receivedImage, jpeg)).toBe(true);
 
 		expect(progress.map((p) => p.phase)).toEqual([
 			'checking',
@@ -310,29 +310,29 @@ describe('print job', () => {
 		expect(progress.filter((p) => p.phase === 'sending').map((p) => p.chunk)).toEqual([0, 1, 2, 3]);
 		expect(progress[5]).toMatchObject({ totalChunks: 3, bytesSent: 25000, totalBytes: 25000 });
 		expect(progress.at(-1)).toMatchObject({ phase: 'printing', jobState: 'finished' });
-		expect(sim.rawFrames).toEqual([]);
+		expect(printer.rawFrames).toEqual([]);
 	});
 
 	it('waits for the OK of each chunk before sending the next', async () => {
-		const { sim, client } = connect({ replyDelayMs: 20, jobStates: ['finished'] });
+		const { printer, client } = connect({ replyDelayMs: 20, jobStates: ['finished'] });
 		const job = client.print(fakeJpeg(25000));
 		job.catch(() => {});
 
 		await vi.advanceTimersByTimeAsync(40); // mixed_status and print_job answered
-		expect(sim.dataPackets).toHaveLength(1);
+		expect(printer.dataPackets).toHaveLength(1);
 		await vi.advanceTimersByTimeAsync(19); // no OK yet
-		expect(sim.dataPackets).toHaveLength(1);
+		expect(printer.dataPackets).toHaveLength(1);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(sim.dataPackets).toHaveLength(2);
+		expect(printer.dataPackets).toHaveLength(2);
 		await vi.advanceTimersByTimeAsync(20);
-		expect(sim.dataPackets).toHaveLength(3);
+		expect(printer.dataPackets).toHaveLength(3);
 		await after(100, job);
 	});
 
 	it('matches an OK that arrives in pieces', async () => {
-		const { sim, client } = connect({ fragmentBytes: 3, trailingNewline: true, jobStates: ['finished'] });
+		const { printer, client } = connect({ fragmentBytes: 3, trailingNewline: true, jobStates: ['finished'] });
 		await after(100, client.print(fakeJpeg(21000)));
-		expect(sim.dataPackets).toHaveLength(3);
+		expect(printer.dataPackets).toHaveLength(3);
 	});
 
 	it.each([
@@ -340,35 +340,35 @@ describe('print job', () => {
 		['an OK for another length', 'cmd data EXTLEN=1021 OK'],
 		['a JSON error', '{"error":{"code":-1},"id":0}']
 	])('stops on %s instead of the expected OK', async (_name, text) => {
-		const { sim, client } = connect({ badAck: { chunk: 1, text } });
+		const { printer, client } = connect({ badAck: { chunk: 1, text } });
 		await expect(after(TIMING.ackSettleMs + 50, client.print(fakeJpeg(30000)))).rejects.toMatchObject(
 			{ code: 'unexpected-reply' }
 		);
-		expect(sim.dataPackets).toHaveLength(2); // chunk 3 was never sent
-		expect(methods(sim)).toEqual(['mixed_status', 'print_job']); // and nothing was "cancelled"
+		expect(printer.dataPackets).toHaveLength(2); // chunk 3 was never sent
+		expect(methods(printer)).toEqual(['mixed_status', 'print_job']); // and nothing was "cancelled"
 		expect(client.printing).toBe(false);
 	});
 
 	it('stops when a chunk is not acknowledged at all', async () => {
-		const { sim, client } = connect({ silentChunk: 0 });
+		const { printer, client } = connect({ silentChunk: 0 });
 		const job = client.print(fakeJpeg(30000));
 		await expect(after(TIMING.ackMs + 50, job)).rejects.toMatchObject({ code: 'timeout' });
-		expect(sim.dataPackets).toHaveLength(1);
-		expect(methods(sim)).toEqual(['mixed_status', 'print_job']);
+		expect(printer.dataPackets).toHaveLength(1);
+		expect(methods(printer)).toEqual(['mixed_status', 'print_job']);
 	});
 
 	it('sends no data when print_job returns no job_id', async () => {
-		const { sim, client } = connect({ printJobReply: { result: {} } });
+		const { printer, client } = connect({ printJobReply: { result: {} } });
 		await expect(after(10, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
 			code: 'unexpected-reply'
 		});
-		expect(sim.dataPackets).toHaveLength(0);
+		expect(printer.dataPackets).toHaveLength(0);
 	});
 
 	it('reports a JSON error from print_job and sends no data', async () => {
-		const { sim, client } = connect({ printJobReply: { error: { code: -5, message: 'busy' } } });
+		const { printer, client } = connect({ printJobReply: { error: { code: -5, message: 'busy' } } });
 		await expect(after(10, client.print(fakeJpeg(3000)))).rejects.toMatchObject({ code: 'rpc' });
-		expect(sim.dataPackets).toHaveLength(0);
+		expect(printer.dataPackets).toHaveLength(0);
 	});
 
 	it('translates SDK error codes in a JSON error reply', async () => {
@@ -380,15 +380,15 @@ describe('print job', () => {
 	});
 
 	it.each(['aborted', 'canceled'])('fails when the job ends as "%s"', async (state) => {
-		const { sim, client } = connect({ jobStates: ['printing', state] });
+		const { printer, client } = connect({ jobStates: ['printing', state] });
 		await expect(after(TIMING.pollIntervalMs + 50, client.print(fakeJpeg(3000)))).rejects.toMatchObject(
 			{ code: 'job-failed' }
 		);
-		expect(methods(sim).slice(2)).toEqual(['job_info', 'job_info']);
+		expect(methods(printer).slice(2)).toEqual(['job_info', 'job_info']);
 	});
 
 	it('gives up after the job timeout without cancelling a pending job', async () => {
-		const { sim, client } = connect({ jobStates: ['pending'] });
+		const { printer, client } = connect({ jobStates: ['pending'] });
 		const seen: (string | null)[] = [];
 		const job = client.print(fakeJpeg(3000), (p) => {
 			if (p.phase === 'printing') seen.push(p.jobState);
@@ -398,42 +398,42 @@ describe('print job', () => {
 			message: expect.stringContaining('pending')
 		});
 		expect(new Set(seen)).toEqual(new Set(['pending']));
-		expect(new Set(methods(sim))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
+		expect(new Set(methods(printer))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
 	});
 
 	it('survives a job_info poll that gets no answer', async () => {
-		const { sim, client } = connect({ jobStates: ['printing', 'finished'] });
+		const { printer, client } = connect({ jobStates: ['printing', 'finished'] });
 		const states: (string | null)[] = [];
 		const job = client.print(fakeJpeg(3000), (p) => {
 			if (p.phase === 'printing') states.push(p.jobState);
 		});
 		job.catch(() => {});
 		await vi.advanceTimersByTimeAsync(5); // data sent, first poll answered "printing"
-		sim.silentMethods.add('job_info');
+		printer.silentMethods.add('job_info');
 		await vi.advanceTimersByTimeAsync(TIMING.pollIntervalMs + TIMING.jobInfoMs); // one poll lost
-		sim.silentMethods.clear();
+		printer.silentMethods.clear();
 		await after(TIMING.pollIntervalMs + 50, job);
 		expect(states).toEqual(['printing', null, 'finished']);
 	});
 
 	it('fails when the printer is unplugged mid-transfer', async () => {
-		const { sim, client } = connect({ replyDelayMs: 20 });
+		const { printer, client } = connect({ replyDelayMs: 20 });
 		const job = client.print(fakeJpeg(40000));
 		job.catch(() => {});
 		await vi.advanceTimersByTimeAsync(70);
-		sim.unplug();
+		printer.unplug();
 		await expect(job).rejects.toMatchObject({ code: 'closed' });
 	});
 
 	it('refuses a second print while one is running, and anything that is not a JPEG', async () => {
-		const { sim, client } = connect({ jobStates: ['finished'] });
+		const { printer, client } = connect({ jobStates: ['finished'] });
 		const first = client.print(fakeJpeg(3000));
 		await expect(client.print(fakeJpeg(3000))).rejects.toMatchObject({ code: 'busy' });
 		await after(50, first);
 
-		const before = sim.frames.length;
+		const before = printer.frames.length;
 		await expect(client.print(new Uint8Array(3000))).rejects.toMatchObject({ code: 'bad-image' });
-		expect(sim.frames).toHaveLength(before);
+		expect(printer.frames).toHaveLength(before);
 	});
 });
 
@@ -498,18 +498,18 @@ describe('allowlist', () => {
 
 	it('only ever puts allowlisted commands on the wire, even when a print fails', async () => {
 		const allowed = new Set(['get_prop', 'mixed_status', 'print_job', 'job_info']);
-		const sims = [
+		const printers = [
 			connect({ jobStates: ['printing', 'finished'] }),
 			connect({ badAck: { chunk: 0, text: 'nope' } }),
 			connect({ jobStates: ['aborted'] }),
 			connect({ status: { ...SAMPLE_STATUS, error: 4 } })
 		];
-		for (const { sim, client } of sims) {
+		for (const { printer, client } of printers) {
 			await after(1, client.getDeviceInfo());
 			await after(TIMING.pollIntervalMs * 2, client.print(fakeJpeg(15000))).catch(() => {});
-			expect(methods(sim).every((method) => allowed.has(method))).toBe(true);
-			expect(sim.rawFrames).toEqual([]);
-			for (const command of sim.commands) {
+			expect(methods(printer).every((method) => allowed.has(method))).toBe(true);
+			expect(printer.rawFrames).toEqual([]);
+			for (const command of printer.commands) {
 				if (command.method === 'print_job') {
 					expect((command.params as { job_type: number }).job_type).toBe(0);
 				}
@@ -527,14 +527,14 @@ describe('settings registry enforcement', () => {
 		['clean', null],
 		['clean_data', null]
 	])('refuses to write unverified "%s" without touching the transport', async (id, value) => {
-		const { sim, client } = connect();
+		const { printer, client } = connect();
 		await expect(client.writeSetting(id, value)).rejects.toMatchObject({ code: 'unverified' });
 		await vi.advanceTimersByTimeAsync(100);
-		expect(sim.frames).toHaveLength(0);
+		expect(printer.frames).toHaveLength(0);
 	});
 
 	it('refuses read-only and unknown settings without touching the transport', async () => {
-		const { sim, client } = connect();
+		const { printer, client } = connect();
 		await expect(client.writeSetting('fw_ver', '9.9.9')).rejects.toMatchObject({ code: 'forbidden' });
 		await expect(client.writeSetting('big_data.printed', 0)).rejects.toMatchObject({
 			code: 'forbidden'
@@ -546,7 +546,7 @@ describe('settings registry enforcement', () => {
 		await expect(client.writeSetting('no-such-setting', 1)).rejects.toMatchObject({
 			code: 'forbidden'
 		});
-		expect(sim.frames).toHaveLength(0);
+		expect(printer.frames).toHaveLength(0);
 	});
 
 	const testRegistry = (status: SettingEntry['status'], method = 'x-test-brightness'): SettingEntry[] => [
@@ -567,21 +567,21 @@ describe('settings registry enforcement', () => {
 	it('sends the write of an entry only once it is marked verified', async () => {
 		const answers = { methods: { 'x-test-brightness': () => ['ok'] } };
 
-		const blocked = new SimulatedPrinter(answers);
+		const blocked = new FakePrinter(answers);
 		const unverified = new PrinterClient(blocked, { firstId: 1, settings: testRegistry('unverified') });
 		await expect(unverified.writeSetting('test', 2)).rejects.toMatchObject({ code: 'unverified' });
 		expect(blocked.frames).toHaveLength(0);
 
-		const sim = new SimulatedPrinter(answers);
-		const verified = new PrinterClient(sim, { firstId: 1, settings: testRegistry('verified') });
+		const printer = new FakePrinter(answers);
+		const verified = new PrinterClient(printer, { firstId: 1, settings: testRegistry('verified') });
 		expect(await after(1, verified.writeSetting('test', 2))).toEqual(['ok']);
-		expect(sim.frames.map(ascii)).toEqual([
+		expect(printer.frames.map(ascii)).toEqual([
 			'cmd json\n{"method":"x-test-brightness","params":[2],"id":1}'
 		]);
 
 		// A value that is not one of the options is refused before it is sent.
 		await expect(verified.writeSetting('test', 3)).rejects.toMatchObject({ code: 'forbidden' });
-		expect(sim.frames).toHaveLength(1);
+		expect(printer.frames).toHaveLength(1);
 	});
 
 	it('needs nothing but the status flip to enable a real entry (cancel / resume)', async () => {
@@ -590,25 +590,25 @@ describe('settings registry enforcement', () => {
 				? { ...entry, status: 'verified' as const }
 				: entry
 		);
-		const sim = new SimulatedPrinter({
+		const printer = new FakePrinter({
 			methods: { cancel_job: () => ['OK'], resume_printer: () => ['OK'] }
 		});
-		const client = new PrinterClient(sim, { firstId: 1, settings: flipped });
+		const client = new PrinterClient(printer, { firstId: 1, settings: flipped });
 
 		await after(5, client.writeSetting('cancel_job', 7));
 		await after(5, client.writeSetting('resume_printer', null));
 		// The official parameter shapes: cancel_job [jobId], resume_printer {}.
-		expect(sim.frames.map(ascii)).toEqual([
+		expect(printer.frames.map(ascii)).toEqual([
 			'cmd json\n{"method":"cancel_job","params":[7],"id":1}',
 			'cmd json\n{"method":"resume_printer","params":{},"id":2}'
 		]);
 		// The transport's denylist lets these through too, so the flip really is all it takes.
-		for (const frame of sim.frames) expect(() => assertSafeFrame(frame)).not.toThrow();
+		for (const frame of printer.frames) expect(() => assertSafeFrame(frame)).not.toThrow();
 
 		// Everything else in that registry is still unverified and still blocked.
 		await expect(client.writeSetting('clean', null)).rejects.toMatchObject({ code: 'unverified' });
 		await expect(client.writeSetting('confirm_job', 7)).rejects.toMatchObject({ code: 'unverified' });
-		expect(sim.frames).toHaveLength(2);
+		expect(printer.frames).toHaveLength(2);
 	});
 
 	it.each([
@@ -626,21 +626,21 @@ describe('settings registry enforcement', () => {
 	])(
 		'refuses "%s" even from an entry marked verified',
 		async (method) => {
-			const sim = new SimulatedPrinter();
-			const client = new PrinterClient(sim, { settings: testRegistry('verified', method) });
+			const printer = new FakePrinter();
+			const client = new PrinterClient(printer, { settings: testRegistry('verified', method) });
 			await expect(client.writeSetting('test', 1)).rejects.toMatchObject({ code: 'forbidden' });
 			await vi.advanceTimersByTimeAsync(100);
-			expect(sim.frames).toHaveLength(0);
+			expect(printer.frames).toHaveLength(0);
 		}
 	);
 
 	it('fills the verified rows with one request per read command', async () => {
-		const { sim, client } = connect();
+		const { printer, client } = connect();
 		expect(client.settingValues()).toEqual({});
 
 		const values = await after(5, client.refreshSettings());
 		const sent = () =>
-			sim.commands.map((command) => `${command.method} ${JSON.stringify(command.params)}`);
+			printer.commands.map((command) => `${command.method} ${JSON.stringify(command.params)}`);
 		expect(sent()).toEqual([
 			'get_prop ["device_info"]',
 			'mixed_status {}',
@@ -669,13 +669,13 @@ describe('settings registry enforcement', () => {
 
 		// Fresh answers are not asked for again.
 		await after(5, client.refreshSettings({ maxAgeMs: Infinity }));
-		expect(sim.commands).toHaveLength(4);
+		expect(printer.commands).toHaveLength(4);
 
 		// A later status poll updates its rows without any extra request.
-		sim.status = { ...SAMPLE_STATUS, 'battery-level': 55 };
+		printer.status = { ...SAMPLE_STATUS, 'battery-level': 55 };
 		await after(1, client.getStatus());
 		expect(client.settingValues()['battery-level']).toBe(55);
-		expect(sim.commands).toHaveLength(5);
+		expect(printer.commands).toHaveLength(5);
 	});
 
 	it('leaves a row empty when the printer does not answer its read, and reads the rest', async () => {

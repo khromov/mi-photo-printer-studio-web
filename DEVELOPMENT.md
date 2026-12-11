@@ -15,8 +15,8 @@ npm run check      # svelte-check / TypeScript
 npm run build      # static site in build/, host it anywhere with HTTPS
 ```
 
-Add `?demo` to the URL for a simulated printer: connect, print and watch the progress without
-hardware or paper. Demo mode never touches `navigator.usb`.
+Without a printer you can still load a photo and check the crop, the preview and the tone
+controls in any browser. Connecting and printing need the real printer.
 
 ## Deploy
 
@@ -64,7 +64,7 @@ All print parameters are in [`src/lib/printer/config.ts`](src/lib/printer/config
 
 | What | Default |
 | --- | --- |
-| Output size | `OUTPUT_SIZE = '1040x1560'` (520 dpi), what the official Xiaomi 1S app renders. **Not yet printed over USB from here.** One-line switch back to `'626x939'` (313 dpi), the size already proven over USB |
+| Output size | `OUTPUT_SIZE = '1040x1560'` (520 dpi), what the official Xiaomi 1S app renders, and printed fine on a real 1S from the browser. One-line switch back to `'626x939'` (313 dpi) if ever needed |
 | JPEG quality | 0.92 |
 | Safe area, per edge | the official app's collage inset: `widthMargin = width / 52` left and right, `heightMargin = (height - (width - widthMargin) * 3 / 2) / 2` top and bottom, i.e. 20 px and 15 px at 1040 × 1560. Override any edge in `SAFE_AREA` after measuring a print |
 | Safe-area guide | `TRIM_GUIDE`, the dashed line in the preview, from a measured print: 36 px at the sides and 26 px at top and bottom at 1040 × 1560. It only moves the guide; prints stay full-bleed |
@@ -137,8 +137,6 @@ resume to "recover".
 
 ## Advanced panel and the settings registry
 
-![The Advanced panel, expanded, with the simulated printer connected](docs/screenshots/advanced.jpg)
-
 The **Advanced** panel (collapsed by default) is generated from
 [`src/lib/printer/settings.ts`](src/lib/printer/settings.ts). Its groups are laid out, in
 order, in up to three stacks of similar height on a CSS grid that wraps to two or one column on
@@ -187,22 +185,24 @@ translated in [`error-codes.ts`](src/lib/printer/error-codes.ts).
 
 ```
 src/lib/printer/     framework-free: config, protocol, guard, settings registry, error codes,
-                     WebUSB transport, image preparation, simulated printer, tests
+                     WebUSB transport, image preparation, tests (fake printer in test-utils.ts)
 src/lib/state/       Svelte 5 rune stores (printer connection, photo editor)
 src/lib/components/  thin UI: paper preview, controls, device panel, print panel, Advanced panel
-docs/screenshots/    README and developer-notes screenshots
+docs/screenshots/    README screenshot
 .github/workflows/   GitHub Pages deploy
 ```
 
-The screenshots were taken in `?demo` mode with a generated test image, so they hold no real
-photos and no real device identifiers (the simulated printer reports a documentation-range MAC).
+The screenshot uses a generated test image with no printer connected, so it holds no real
+photos and no device identifiers.
 
 ## What is and is not tested
 
-- Tested (unit tests against a simulated printer and a mock `USBDevice`): chunk framing
-  bytes, ACK matching, timeouts for unanswered methods, the idle/error check, serialised
-  requests, the reader loop, the allowlist, the registry gate, the denylist, the crop
-  geometry and the safe-area formula.
-- **Not yet run against the real printer from the browser.** The protocol was verified with
-  the Python script at 626 × 939. The WebUSB port, the browser-encoded JPEG, the 1040 × 1560
-  default and every `unverified` entry still need a first test on hardware.
+- Tested (unit tests against a fake printer that replays replies captured from a real 1S, and
+  a mock `USBDevice`): chunk framing bytes, ACK matching, timeouts for unanswered methods, the
+  idle/error check, serialised requests, the reader loop, the allowlist, the registry gate, the
+  denylist, the crop geometry and the safe-area formula.
+- **Tested on a real printer (macOS, Chrome):** connecting over WebUSB, the status readout and
+  printing a browser-encoded 1040 × 1560 JPEG end to end. The protocol was first worked out with
+  a Python script (626 × 939 and 1040 × 1560 both print).
+- **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
+  Windows and Linux (see Browser requirements), and Android.

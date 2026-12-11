@@ -34,9 +34,6 @@
 <section class="card" aria-labelledby="device-title">
 	<header>
 		<h2 id="device-title" class="card-title">Printer</h2>
-		{#if printer.demo}
-			<span class="tag mono">Demo · simulated</span>
-		{/if}
 	</header>
 
 	<div class="lcd mono">
@@ -135,16 +132,6 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
-	}
-
-	.tag {
-		padding: 3px 9px;
-		border-radius: 999px;
-		background: var(--ink);
-		color: var(--paper);
-		font-size: 11px;
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
 	}
 
 	/* The device readout. */
