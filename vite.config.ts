@@ -10,7 +10,18 @@ function basePath(): '' | `/${string}` {
 	return base as '' | `/${string}`;
 }
 
+/** The commit being built: GitHub Actions sets GITHUB_SHA; local builds say "dev". */
+function buildCommit(): string {
+	const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env;
+	const sha = env?.GITHUB_SHA ?? '';
+	return /^[0-9a-f]{40}$/.test(sha) ? sha : 'dev';
+}
+
 export default defineConfig({
+	define: {
+		__APP_COMMIT__: JSON.stringify(buildCommit()),
+		__APP_BUILT_AT__: JSON.stringify(new Date().toISOString())
+	},
 	plugins: [
 		sveltekit({
 			compilerOptions: {

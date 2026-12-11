@@ -1,4 +1,9 @@
 <script lang="ts">
+	const REPO_URL = 'https://github.com/khromov/mi-photo-printer-studio-web';
+	const COMMIT = __APP_COMMIT__;
+	/** "2026-12-11 19:40 UTC" */
+	const BUILT_AT = `${__APP_BUILT_AT__.slice(0, 10)} ${__APP_BUILT_AT__.slice(11, 16)} UTC`;
+
 	import {
 		CALIBRATION_HELP,
 		SETTINGS,
@@ -225,10 +230,29 @@
 				</ol>
 			{/if}
 		</details>
+
+		<p class="version mono">
+			Version
+			{#if COMMIT === 'dev'}
+				dev
+			{:else}
+				<a href="{REPO_URL}/commit/{COMMIT}" target="_blank" rel="noopener noreferrer">{COMMIT.slice(0, 7)}</a>
+			{/if}
+			· built {BUILT_AT}
+		</p>
 	</div>
 </section>
 
 <style>
+	.version {
+		font-size: 12px;
+		color: var(--ink-soft);
+	}
+
+	.version a {
+		color: inherit;
+	}
+
 	section,
 	.body {
 		display: flex;

@@ -25,7 +25,8 @@ controls in any browser. Connecting and printing need the real printer.
 Pushes to `main` (or a manual run) go through
 [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): `npm ci`, `npm run check`,
 `npm test`, then `npm run build` with `BASE_PATH=/<repository name>`, and the `build/` folder is
-published with `actions/upload-pages-artifact` and `actions/deploy-pages`. In the repository
+published with `actions/upload-pages-artifact` and `actions/deploy-pages`. The Advanced panel
+shows which commit is live: the build bakes in `GITHUB_SHA` (local builds say "dev"). In the repository
 settings, **Pages → Source** must be **GitHub Actions**.
 
 GitHub Pages serves the site from a sub-path, so `vite.config.ts` reads `BASE_PATH` from the
