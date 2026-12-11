@@ -87,6 +87,27 @@ describe('Web Serial detection and the port chooser', () => {
 		});
 	});
 
+	it('shows the chooser unfiltered when the browser rejects Bluetooth filters', async () => {
+		const port = {};
+		const requestPort = vi
+			.fn()
+			.mockRejectedValueOnce(new TypeError("Failed to execute 'requestPort': filter is empty."))
+			.mockResolvedValueOnce(port);
+		vi.stubGlobal('navigator', { serial: { requestPort } });
+		await expect(requestBluetoothPort()).resolves.toBe(port);
+		expect(requestPort).toHaveBeenCalledTimes(2);
+		expect(requestPort).toHaveBeenLastCalledWith();
+	});
+
+	it('does not reopen the chooser after the user closed it', async () => {
+		const requestPort = vi.fn(async () => {
+			throw new DOMException('No port selected by the user.', 'NotFoundError');
+		});
+		vi.stubGlobal('navigator', { serial: { requestPort } });
+		await expect(requestBluetoothPort()).rejects.toMatchObject({ name: 'NotFoundError' });
+		expect(requestPort).toHaveBeenCalledTimes(1);
+	});
+
 	it('rejects cleanly without Web Serial', async () => {
 		vi.stubGlobal('navigator', {});
 		await expect(requestBluetoothPort()).rejects.toMatchObject({ code: 'transport' });

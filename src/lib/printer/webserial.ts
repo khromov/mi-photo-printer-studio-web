@@ -6,11 +6,13 @@
  * port. It is a plain byte pipe; the frames come from bluetooth.ts, and every write is checked
  * by `assertSafeLegacyFrames` first, whatever produced it.
  *
- * Browsers open these ports by service type only. On macOS that lookup lands on the 1S's Apple
+ * Chromium opens these ports by service type only. On macOS that lookup lands on the 1S's Apple
  * accessory channel (22), never its print channel (1), so `open()` fails with "NetworkError:
- * Failed to open serial port" and the app falls back to the local bridge. Other systems may
- * resolve to channel 2, which also speaks the print protocol; untried. A failure is reported as
- * such, and nothing has been sent.
+ * Failed to open serial port" and the app falls back to the local bridge. Firefox opens the
+ * /dev/cu port macOS makes for the printer instead, which lands on the same channel: it opens,
+ * then closes before the printer answers, so macOS skips Web Serial in every browser. Other
+ * systems may resolve to channel 2, which also speaks the print protocol; untried. A failure is
+ * reported as such, and nothing has been sent.
  */
 import { BLUETOOTH } from './config';
 import { PrinterError } from './errors';
@@ -18,7 +20,7 @@ import { assertSafeLegacyFrames } from './guard';
 import { deriveLegacyKey } from './hannto';
 import type { Transport } from './transport';
 
-/* The slice of the Web Serial API used here (Chromium; no @types package needed). */
+/* The slice of the Web Serial API used here (Chromium, Firefox; no @types package needed). */
 
 export interface SerialPortInfoLike {
 	usbVendorId?: number;
@@ -49,7 +51,7 @@ function serial(): SerialLike | undefined {
 	return (navigator as Navigator & { serial?: SerialLike }).serial;
 }
 
-/** Web Serial exists (desktop Chromium) and the page is a secure context. */
+/** Web Serial exists (desktop Chromium, Firefox 151+) and the page is a secure context. */
 export function isWebSerialSupported(): boolean {
 	return serial() !== undefined;
 }
@@ -58,14 +60,24 @@ export function isWebSerialSupported(): boolean {
  * Show the browser's port chooser, limited to Bluetooth Serial Port Profile ports. The user
  * picks the printer; nothing here scans for or iterates over devices. Must be called from a
  * click handler.
+ *
+ * Bluetooth filters are a Chromium feature. A browser without them (possibly Firefox) may
+ * reject the filter with a TypeError: the chooser is then shown unfiltered, listing the
+ * system's serial ports, so the attempt can still go on (or fall back to the bridge) instead
+ * of stopping at an error.
  */
-export function requestBluetoothPort(): Promise<SerialPortLike> {
+export async function requestBluetoothPort(): Promise<SerialPortLike> {
 	const api = serial();
-	if (!api) return Promise.reject(new PrinterError('transport', 'This browser has no Web Serial.'));
-	return api.requestPort({
-		filters: [{ bluetoothServiceClassId: BLUETOOTH.sppServiceClassId }],
-		allowedBluetoothServiceClassIds: [BLUETOOTH.sppServiceClassId]
-	});
+	if (!api) throw new PrinterError('transport', 'This browser has no Web Serial.');
+	try {
+		return await api.requestPort({
+			filters: [{ bluetoothServiceClassId: BLUETOOTH.sppServiceClassId }],
+			allowedBluetoothServiceClassIds: [BLUETOOTH.sppServiceClassId]
+		});
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		return api.requestPort();
+	}
 }
 
 /** Is this the Serial Port Profile (16-bit 0x1101 or the full UUID)? */

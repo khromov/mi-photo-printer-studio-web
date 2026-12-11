@@ -47,7 +47,7 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
 - Tested path: macOS. On Windows the interface is printer-class, so the stock printer driver
   will probably hold it and WebUSB cannot claim it without a WinUSB driver. Untested.
 - Bluetooth needs the printer paired with the computer first, and either **Web Serial**
-  (desktop Chrome or Edge, not on macOS) or the local bridge. See [Bluetooth](#bluetooth).
+  (desktop Chrome or Edge, Firefox 151+, Chrome on Android; not on macOS) or the local bridge. See [Bluetooth](#bluetooth).
 
 ## How the editor behaves
 
@@ -160,7 +160,7 @@ reverse engineering is in the research repository (`docs/FIRMWARE-BINDING.md`,
 | Codec (key, RC4, frames, stream parser) | checked against fixed vectors from the Python reference and Hannto's SDK |
 | Read-only JSON on this path | **verified live** (firmware 2.1.2_0015): `mixed_status` and `get_prop ["device_info"]`, on RFCOMM channels 1 and 2 |
 | The local bridge on macOS | **verified live**: the app's own client → bridge → channel 1, no address typed |
-| Web Serial on macOS | **cannot work** with this printer (below) |
+| Web Serial on macOS | **cannot work** with this printer, in Chrome or Firefox 162 (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
 | Printing (`print_job` + file frames + `job_info`) | **verified live**: a photo printed on macOS through the bridge, with the values in `BLUETOOTH` in `config.ts` (from Hannto's SDK and the official plugin) |
 
@@ -181,7 +181,8 @@ record names. The printer's service records:
 
 macOS matches `0x1101` anywhere in a record and the Apple record comes first, so Web Serial
 (and the OS's `/dev/cu.XiaomiPhotoPrinter1S-…` port) land on channel 22, which refuses:
-`NetworkError: Failed to open serial port`. Channels 1 and 2 both speak the print protocol
+`NetworkError: Failed to open serial port`. Firefox's Web Serial lists that `/dev/cu` port and
+opens it, but the link closes before the printer answers `mixed_status`. Channels 1 and 2 both speak the print protocol
 (checked live with the smoke script). Other OSes may resolve `0x1101` to the unnamed record
 (channel 2) and work; nobody has tried.
 
