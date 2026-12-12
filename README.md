@@ -17,10 +17,17 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
   USB is tested on macOS; on Windows the system's printer driver may hold on to the printer
   and keep the browser from reaching it.
 
-**Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. If
-the browser can't reach the printer by itself (on a Mac it never can), the app asks you to run
-the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and keep it open while you
-print.
+**Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. This
+works in Firefox too. If the browser can't reach the printer by itself (on a Mac it never can),
+the app asks you to run the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and
+keep it open while you print.
+
+**Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed. Pair the
+printer with your phone, press **Connect over Bluetooth** and enter the printer's Bluetooth
+address (it's in your Bluetooth settings).
+
+**iPhone and iPad** can't connect to the printer: Apple doesn't let browsers there use USB or
+this kind of Bluetooth. You can still load a photo and check the crop.
 
 ## How to use it
 
