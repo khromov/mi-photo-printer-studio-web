@@ -5,7 +5,7 @@
 	async function copyLog(): Promise<void> {
 		const link =
 			printer.link === 'bluetooth'
-				? `bluetooth (${printer.bluetoothRoute ?? 'connecting'})`
+				? `bluetooth (${[printer.bluetoothRoute ?? 'connecting', printer.bluetoothPath].filter(Boolean).join(', ')})`
 				: (printer.link ?? 'not connected');
 		const text = formatWireLog(printer.log, { commit: COMMIT, userAgent: navigator.userAgent, link });
 		try {

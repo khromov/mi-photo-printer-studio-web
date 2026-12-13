@@ -1,11 +1,12 @@
 /**
- * The legacy Bluetooth codec against fixed vectors.
+ * The Bluetooth codecs (legacy type 2 and plaintext type 0) against fixed vectors.
  *
  * The MAC here is made up (a locally administered address, so it belongs to no real device)
  * and chosen so every byte and nibble of the key permutation is distinct. The expected bytes
  * were produced by the Python reference (`legacy_rc4_probe.py`: pycryptodome's ARC4, its
  * `mac_key` and `legacy_frame`) and, for file frames, by an independent Python port of
- * Hannto's SDK `RequestController`, not by this code.
+ * Hannto's SDK `RequestController`, not by this code. The plaintext vectors were produced by
+ * the frame function of the Python script that printed over plaintext on a real 1S.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -18,14 +19,19 @@ import {
 	INTERACTIVE,
 	LEGACY_FILE_CHUNK,
 	MAX_BODY_LENGTH,
+	PLAIN_FILE_CHUNK,
 	SPLIT_FLAG,
 	buildLegacyFileFrames,
 	buildLegacyJsonFrame,
+	buildPlainFileFrames,
+	buildPlainJsonFrame,
 	decodeLegacyResponse,
+	decodePlainResponse,
 	deriveLegacyKey,
 	encodeFrame,
 	frameChecksum,
 	legacyRc4,
+	nextSequence,
 	normalizeMac,
 	parseFrame,
 	parseFrames,
@@ -59,6 +65,14 @@ const SMOKE_FRAME = unhex(`
 	77 3b 18 ee bb b9 52 2d 35 b3 49 01 45 e2 a0 06
 	b1 98 25 d2 ec 34 f6 63 94 b1 39 c6 ce 7a 5f 5d
 	fc 7e`);
+
+/** buildPlainJsonFrame(SMOKE_BODY, 1): arc_msg_sn = msg_sn = 1, attribute 44 (type 0, no split). */
+const PLAIN_SMOKE_FRAME = unhex(`
+	7e 64 00 01 06 03 01 00 00 00 01 00 00 00 01 00
+	01 00 2c 00 7b 22 6d 65 74 68 6f 64 22 3a 22 6d
+	69 78 65 64 5f 73 74 61 74 75 73 22 2c 22 70 61
+	72 61 6d 73 22 3a 7b 7d 2c 22 69 64 22 3a 31 7d
+	c1 7e`);
 
 /** The reply the real printer gave to SMOKE_BODY (119 bytes), and its RC4 under TEST_BLUETOOTH_MAC. */
 const STATUS_REPLY =
@@ -178,6 +192,89 @@ describe('JSON request frame', () => {
 	});
 });
 
+describe('plaintext JSON request frame', () => {
+	it('builds the 66-byte mixed_status frame byte for byte', () => {
+		const frame = buildPlainJsonFrame(SMOKE_BODY, 1);
+		expect(frame.length).toBe(66);
+		expect(hex(frame)).toBe(hex(PLAIN_SMOKE_FRAME));
+	});
+
+	it('puts the JSON in as is, with type 0 and no split flag in the attribute', () => {
+		const frame = parseFrame(buildPlainJsonFrame(SMOKE_BODY, 1));
+		expect(frame).toMatchObject({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.json,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.none,
+			split: false,
+			attribute: 44
+		});
+		expect(new TextDecoder().decode(frame.body)).toBe(SMOKE_BODY);
+	});
+
+	it('writes the sequence into both arc_msg_sn and msg_sn', () => {
+		const frame = buildPlainJsonFrame(SMOKE_BODY, 0x01020304);
+		expect(hex(frame.subarray(6, 14))).toBe('0403020104030201');
+		expect(() => buildPlainJsonFrame(SMOKE_BODY, 0x100000000)).toThrow(RangeError);
+	});
+});
+
+describe('plaintext file frames', () => {
+	/** 2500 bytes, job 14, the sequence starting at 5: the vectors from the Python frame function. */
+	const data = Uint8Array.from({ length: 2500 }, (_, i) => (i * 31 + 7) & 0xff);
+
+	it('match the Python reference byte for byte', async () => {
+		const frames = buildPlainFileFrames(14, data, 5);
+		expect(frames.map((frame) => frame.length)).toEqual([1014, 1014, 550]);
+		expect(await sha256(frames)).toBe('074f71eaab016ac1b422f0d8f3ecccfc3b8eaf98805a6e7f2204b0e23ee72f1d');
+		expect(hex(frames[2].subarray(0, 20))).toBe('7e64000206020700000007000000030003001022');
+	});
+
+	it('carry the sequence on per frame, number packages 1..N, split, and prefix the job id', () => {
+		const frames = buildPlainFileFrames(77, data, 41).map((frame) => parseFrame(frame));
+		const rebuilt: number[] = [];
+		frames.forEach((frame, i) => {
+			expect(frame).toMatchObject({
+				channel: CHANNEL.file,
+				interactive: INTERACTIVE.request,
+				encoding: ENCODING.file,
+				arcMsgSn: 41 + i,
+				msgSn: 41 + i,
+				packageTotal: 3,
+				packageNumber: i + 1,
+				encryption: ENCRYPTION.none,
+				split: true
+			});
+			expect(new DataView(frame.body.buffer, frame.body.byteOffset).getUint32(0, true)).toBe(77);
+			rebuilt.push(...frame.body.subarray(4));
+		});
+		expect(Uint8Array.from(rebuilt)).toEqual(data);
+		expect(frames[0].body.length).toBe(PLAIN_FILE_CHUNK + 4);
+	});
+
+	it('leave the split flag clear when the whole image fits in one frame', () => {
+		const [frame] = buildPlainFileFrames(14, data.subarray(0, 100), 9);
+		expect(hex(frame.subarray(0, 20))).toBe('7e64000206020900000009000000010001006800');
+		expect(parseFrame(frame).split).toBe(false);
+	});
+
+	it('wrap the sequence from 0xffffffff to 1', () => {
+		const frames = buildPlainFileFrames(1, data, 0xffffffff).map((frame) => parseFrame(frame));
+		expect(frames.map((frame) => frame.msgSn)).toEqual([0xffffffff, 1, 2]);
+		expect(nextSequence(0)).toBe(1);
+		expect(nextSequence(7)).toBe(8);
+		expect(nextSequence(0xffffffff)).toBe(1);
+	});
+
+	it('refuse nonsense', () => {
+		expect(() => buildPlainFileFrames(1, new Uint8Array(0), 1)).toThrow(RangeError);
+		expect(() => buildPlainFileFrames(-1, data, 1)).toThrow(RangeError);
+		expect(() => buildPlainFileFrames(1, data, 1, MAX_BODY_LENGTH)).toThrow(RangeError);
+	});
+});
+
 describe('file frames', () => {
 	const data = Uint8Array.from({ length: 2000 }, (_, i) => (i * 7) & 0xff);
 
@@ -238,6 +335,25 @@ describe('parsing', () => {
 		expect(new TextDecoder().decode(decodeLegacyResponse(parseFrame(responseFrame('{"a":1}', { encryption: 0 })), KEY))).toBe('{"a":1}');
 		const aes = parseFrame(responseFrame('{"a":1}', { encryption: 5 }));
 		expect(() => decodeLegacyResponse(aes, KEY)).toThrow(FrameError);
+	});
+
+	it('reads a plaintext response as is, without trailing NULs, and refuses other types', () => {
+		const withNul = encodeFrame({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.response,
+			encoding: ENCODING.json,
+			arcMsgSn: 3,
+			msgSn: 3,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.none,
+			split: false,
+			body: utf8('{"result":{},"id":3}\0\0')
+		});
+		expect(new TextDecoder().decode(decodePlainResponse(parseFrame(withNul)))).toBe('{"result":{},"id":3}');
+		expect(new TextDecoder().decode(decodePlainResponse(parseFrame(responseFrame('{"a":1}', { encryption: 0 }))))).toBe('{"a":1}');
+		expect(() => decodePlainResponse(parseFrame(responseFrame('{"a":1}')))).toThrow(/not the plaintext path/);
+		expect(() => decodePlainResponse(parseFrame(responseFrame('{"a":1}', { encryption: 5 })))).toThrow(FrameError);
 	});
 
 	it('rejects bad checksums, markers, versions and lengths', () => {

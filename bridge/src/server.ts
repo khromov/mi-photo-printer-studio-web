@@ -4,17 +4,20 @@
  *
  * Who may use it: only pages from the app's origins (the published site, and http on
  * localhost / 127.0.0.1 for development, plus any --allow-origin), and only through a Host of
- * 127.0.0.1 or localhost (no DNS rebinding). One printer connection at a time.
+ * 127.0.0.1 or localhost (no DNS rebinding). One printer connection at a time: a session that
+ * ends frees the printer only once its helper has let go of the link, and until then another
+ * session's open is answered `busy` (it may retry).
  *
  * What it will do: list paired photo printers; open one of those (nothing else); and pass
- * on only well-formed legacy type-2 frames whose decrypted commands clear the app's own hard
- * floor (`assertSafeLegacyFrames`: denylist, job_type 0, JSON on channel 1, image data on
- * channel 2). It never scans for devices and never contacts anything but the printer.
+ * on only well-formed plaintext (type 0) or legacy (type 2) frames whose commands clear the
+ * app's own hard floor (`assertSafeBluetoothFrames`: denylist, job_type 0, JSON on channel 1,
+ * image data on channel 2; legacy frames decrypted with the key of the printer it opened). It
+ * never scans for devices and never contacts anything but the printer.
  */
 import { createServer, type Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { BRIDGE, isPhotoPrinterName, type BridgeEvent, type PairedPrinter } from '../../src/lib/printer/bridge-protocol';
-import { assertSafeLegacyFrames } from '../../src/lib/printer/guard';
+import { assertSafeBluetoothFrames } from '../../src/lib/printer/guard';
 import { deriveLegacyKey, normalizeMac } from '../../src/lib/printer/hannto';
 import { BridgeError, type Link, type Platform } from './platform';
 import { CLOSE, WebSocketPeer, rejectUpgrade, upgradeKey } from './websocket';
@@ -147,7 +150,7 @@ export function createBridge(options: BridgeOptions): Bridge {
 				return fatal('Not an RFCOMM channel.');
 			}
 			if (owner && owner !== self) {
-				send({ type: 'error', message: 'The printer is already in use by another page or tab.' });
+				send({ type: 'error', code: 'busy', message: 'The printer is already in use by another page or tab.' });
 				return;
 			}
 			owner = self;
@@ -165,14 +168,16 @@ export function createBridge(options: BridgeOptions): Bridge {
 					},
 					closed: (reason) => {
 						log(`link closed: ${reason}`);
+						// Let the helper finish too before the printer is free for another session.
+						const ending = link?.close();
 						link = null;
-						release();
+						void (ending ?? Promise.resolve()).finally(release);
 						send({ type: 'closed', reason });
 						peer.close(CLOSE.normal, 'link closed');
 					}
 				});
 				if (ended) {
-					opened.close();
+					await opened.close();
 					return;
 				}
 				link = opened;
@@ -215,7 +220,7 @@ export function createBridge(options: BridgeOptions): Bridge {
 				if (!link || !key) return fatal('No printer is open.');
 				try {
 					// The app checks this too; the bridge does not rely on it.
-					assertSafeLegacyFrames(bytes, key);
+					assertSafeBluetoothFrames(bytes, key);
 				} catch (error) {
 					log(`refused frame from ${origin}: ${message(error)}`);
 					return fatal(`Refused by the bridge: ${message(error)}`);
@@ -232,10 +237,12 @@ export function createBridge(options: BridgeOptions): Bridge {
 			close() {
 				ended = true;
 				peers.delete(peer);
-				link?.close();
+				const closing = link?.close();
 				link = null;
-				// While opening, open() releases the printer once the helper is settled.
-				if (!opening) release();
+				// The printer is free once the helper has let go of the link, not before: a new link
+				// must not race the old one closing. While opening, open() releases it once settled.
+				if (closing) void closing.finally(release);
+				else if (!opening) release();
 			}
 		});
 		send({ type: 'hello', bridge: BRIDGE.name, version, platform: platform.name });

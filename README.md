@@ -18,20 +18,25 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
   and keep the browser from reaching it.
 
 **Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. This
-works in Firefox too. If the browser can't reach the printer by itself (on a Mac it never can),
-the app asks you to run the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and
-keep it open while you print.
+works in Firefox too. If the printer has been added to the Xiaomi Mi Home app, that's all;
+otherwise the app may ask for the printer's Bluetooth address (it's in your Bluetooth
+settings). If the browser can't reach the printer by itself (on a Mac it never can), the app
+asks you to run the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and keep it
+open while you print. The bridge finds the address by itself.
 
 **Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed. Pair the
-printer with your phone, press **Connect over Bluetooth** and enter the printer's Bluetooth
-address (it's in your Bluetooth settings).
+printer with your phone and press **Connect over Bluetooth**. No address is needed if the
+printer has been added to the Mi Home app; otherwise the app asks for it (it's in your
+Bluetooth settings). If Chrome says **No compatible devices found**, forget the printer in your
+phone's Bluetooth settings and pair it again while it's switched on.
 
 **iPhone and iPad** can't connect to the printer: Apple doesn't let browsers there use USB or
 this kind of Bluetooth. You can still load a photo and check the crop.
 
 ## How to use it
 
-1. Switch the printer on and wait for a **solid white LED**.
+1. Switch the printer on. Its light blinks blue while it waits for a connection and turns
+   solid white once connected.
 2. Connect it to your computer with the USB-C cable, open the app and press **Connect by
    USB**, then pick the printer in the browser's list.
 3. **Pick a photo**: drop it on the sheet or click to choose one. Drag it to adjust the crop,

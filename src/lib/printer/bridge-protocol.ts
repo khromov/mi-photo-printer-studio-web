@@ -8,7 +8,8 @@
  *
  *   app → bridge   text  {"type":"list"}                          paired photo printers?
  *                  text  {"type":"open","address":…,"channel":1}  open the RFCOMM link
- *                  binary legacy Hannto frames (after "opened"), checked by the bridge too
+ *                  binary Hannto frames (after "opened"), checked by the bridge too: legacy
+ *                         (type 2) from every version, plaintext (type 0) from 0.2.0 on
  *   bridge → app   text  hello · printers · opened · error · closed (below)
  *                  binary whatever the printer sends
  *
@@ -25,8 +26,35 @@ export const BRIDGE = {
 	/** RFCOMM channel of the print protocol on the 1S (verified; channel 2 answers too). */
 	defaultChannel: 1,
 	/** Largest message either side accepts. Frames are at most 1045 bytes; writes batch a few. */
-	maxMessageBytes: 64 * 1024
+	maxMessageBytes: 64 * 1024,
+	/**
+	 * The first version whose floor passes plaintext (type 0) frames. Older ones (0.1.x, still
+	 * in npx caches) end the session on one, so the app keeps to the legacy path with them.
+	 */
+	plaintextSince: '0.2.0'
 } as const;
+
+/** "1.2.3", "1.2.3-beta.1" or "1.2.3+build" → its number and whether it is a prerelease; null otherwise. */
+function parseVersion(version: string): { core: [number, number, number]; prerelease: boolean } | null {
+	const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+	if (!match) return null;
+	return { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: match[4] !== undefined };
+}
+
+/**
+ * Does a bridge reporting `version` in its hello pass plaintext frames? By semver precedence
+ * against BRIDGE.plaintextSince (a release): a prerelease of that same version (0.2.0-beta.1)
+ * comes before it, so it does not count. Unknown versions: no.
+ */
+export function bridgeTakesPlaintext(version: string): boolean {
+	const have = parseVersion(version);
+	const need = parseVersion(BRIDGE.plaintextSince);
+	if (!have || !need) return false;
+	for (let i = 0; i < 3; i++) {
+		if (have.core[i] !== need.core[i]) return have.core[i] > need.core[i];
+	}
+	return !have.prerelease;
+}
 
 export interface PairedPrinter {
 	/** As the OS shows it, e.g. "Xiaomi...Photo Printer 1S-B146". */
@@ -43,8 +71,12 @@ export type BridgeEvent =
 	| { type: 'hello'; bridge: string; version: string; platform: string }
 	| { type: 'printers'; printers: PairedPrinter[] }
 	| { type: 'opened'; address: string; channel: number }
-	/** The request failed, or the session is over (the socket closes after a fatal one). */
-	| { type: 'error'; message: string }
+	/**
+	 * The request failed, or the session is over (the socket closes after a fatal one). `busy`
+	 * (0.2.0 on): another session still holds the printer, or its link is still closing; the
+	 * session stays usable, so the open may be retried.
+	 */
+	| { type: 'error'; message: string; code?: 'busy' }
 	/** The Bluetooth link ended. */
 	| { type: 'closed'; reason: string };
 

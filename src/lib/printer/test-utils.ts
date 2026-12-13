@@ -5,9 +5,18 @@
  * real 1S, stays silent for methods it does not know (exactly like the firmware), and records
  * everything written to it.
  *
- * With `bluetoothMac` it speaks the legacy Bluetooth path instead (hannto.ts): it decrypts
- * type-2 frames, answers in type-2 frames, collects file frames, and, like the firmware,
- * answers a command it cannot decrypt or parse with `event.rpt_err` -8201.
+ * With `bluetoothMac` it speaks Bluetooth frames instead (hannto.ts), as one RFCOMM connection
+ * to a 1S with that address (a new instance is a new connection). As seen live:
+ *
+ *   - the first frame fixes the connection's mode: plaintext (type 0) or legacy (type 2); every
+ *     frame of the other kind is refused, and a new connection starts over
+ *   - legacy frames are decrypted with the address's key and answered in type-2 frames
+ *   - plaintext frames are answered in plaintext if the printer was added to the Mi Home app
+ *     (`activated`); otherwise (the default) every one is refused
+ *   - every refusal (wrong mode, wrong key, not activated, unparseable) is the same plaintext
+ *     (type-0) `event.rpt_err` -8201
+ *
+ * It also collects file frames.
  *
  * Deliberately not guarded by guard.ts: tests use it to prove that the protocol layer alone
  * never writes a forbidden frame.
@@ -100,8 +109,23 @@ export interface FakePrinterOptions {
 	badAck?: { chunk: number; text: string };
 	/** 0-based chunk index that gets no answer at all. */
 	silentChunk?: number;
-	/** Speak the legacy Bluetooth frames of the printer with this address instead of USB text. */
+	/**
+	 * Speak the Bluetooth frames of the printer with this address instead of USB text. Its
+	 * device_info then names this address, as a real one names its own.
+	 */
 	bluetoothMac?: string;
+	/**
+	 * Bluetooth: the printer was added to the Mi Home app, so it also takes plaintext (type 0)
+	 * frames and answers them in plaintext. Default false: -8201 to every plaintext frame.
+	 */
+	activated?: boolean;
+	/**
+	 * Bluetooth, not activated: no answer at all to plaintext frames, instead of the -8201 seen
+	 * live. (They still fix the connection's mode.)
+	 */
+	silentToPlaintext?: boolean;
+	/** Bluetooth: end every plaintext reply body with a NUL, as a C sender might. */
+	nulTerminatedReplies?: boolean;
 	/** Bluetooth: methods answered with `event.rpt_err` (no id) instead of a reply. */
 	errorEventMethods?: string[];
 	/** Bluetooth: send `event.rpt_err` once this many file frames have arrived. */
@@ -152,6 +176,8 @@ export class FakePrinter implements Transport {
 	readonly dataPackets: FakeDataPacket[] = [];
 	/** Bluetooth file frames (channel 2), decrypted. */
 	readonly fileFrames: FakeFileFrame[] = [];
+	/** Bluetooth: every frame received, parsed, in order (JSON and file frames alike). */
+	readonly bluetoothFrames: Frame[] = [];
 	/** Frames that are neither: raw text that the real printer's debug shell would read. */
 	readonly rawFrames: string[] = [];
 	closed = false;
@@ -167,12 +193,18 @@ export class FakePrinter implements Transport {
 	#onData: ((chunk: Uint8Array) => void) | null = null;
 	#onClose: ((error?: Error) => void) | null = null;
 	#job: FakeJob | null = null;
+	/** Bluetooth: how the frame being answered came in; replies and events go back the same way. */
+	#replyPath: { encryption: number; msgSn: number } = { encryption: ENCRYPTION.legacyRc4, msgSn: 0 };
+	/** Bluetooth: this connection's mode, fixed by its first frame. */
+	#mode: 'plain' | 'legacy' | null = null;
 
 	constructor(options: FakePrinterOptions = {}) {
 		this.#options = options;
 		this.#key = options.bluetoothMac ? deriveLegacyKey(options.bluetoothMac) : null;
 		this.silentMethods = new Set(options.silentMethods);
-		this.deviceInfo = options.deviceInfo ?? { ...SAMPLE_DEVICE_INFO };
+		this.deviceInfo =
+			options.deviceInfo ??
+			(options.bluetoothMac ? { ...SAMPLE_DEVICE_INFO, mac: options.bluetoothMac } : { ...SAMPLE_DEVICE_INFO });
 		this.status = options.status ?? { ...SAMPLE_STATUS };
 	}
 
@@ -249,6 +281,26 @@ export class FakePrinter implements Transport {
 		});
 	}
 
+	/**
+	 * Bluetooth: a plaintext (type-0) frame carrying `json`. What sequence number a real 1S puts
+	 * on its replies is not pinned down; this one echoes the request's.
+	 */
+	plainFrame(json: string, msgSn = 0): Uint8Array<ArrayBuffer> {
+		const body = encoder.encode(json);
+		return encodeFrame({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.response,
+			encoding: ENCODING.json,
+			arcMsgSn: msgSn,
+			msgSn,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.none,
+			split: false,
+			body: this.#options.nulTerminatedReplies ? Uint8Array.from([...body, 0]) : body
+		});
+	}
+
 	#end(error?: Error): void {
 		if (this.closed) return;
 		this.closed = true;
@@ -264,14 +316,27 @@ export class FakePrinter implements Transport {
 			return;
 		}
 		for (const frame of frames) {
-			if (frame.encryption !== ENCRYPTION.legacyRc4) {
-				// The registration-gated paths: the unbound 1S answers -8201.
-				this.#reply(PARSE_ERROR_EVENT);
+			this.bluetoothFrames.push(frame);
+			this.#replyPath = { encryption: frame.encryption, msgSn: frame.msgSn };
+			const plaintext = frame.encryption === ENCRYPTION.none;
+			if (!plaintext && frame.encryption !== ENCRYPTION.legacyRc4) {
+				this.#refuse(); // the DH/AES types
 				continue;
 			}
-			const plain = decodeLegacyResponse(frame, key);
+			this.#mode ??= plaintext ? 'plain' : 'legacy';
+			if (plaintext !== (this.#mode === 'plain')) {
+				this.#refuse(); // not this connection's mode
+				continue;
+			}
+			if (plaintext && !this.#options.activated) {
+				if (!this.#options.silentToPlaintext) this.#refuse();
+				continue;
+			}
+			// Taken as is: image bytes may well end in zeros, and a JSON command must not.
+			const plain = plaintext ? frame.body.slice() : decodeLegacyResponse(frame, key);
 			if (frame.channel === CHANNEL.json) {
-				if (!this.#handleJson(new TextDecoder().decode(plain))) this.#reply(PARSE_ERROR_EVENT);
+				// A wrong key gives bytes that are not JSON.
+				if (!this.#handleJson(new TextDecoder().decode(plain))) this.#refuse();
 			} else if (frame.channel === CHANNEL.file && plain.length >= 4) {
 				const jobId = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0, true);
 				const payload = plain.subarray(4);
@@ -298,7 +363,7 @@ export class FakePrinter implements Transport {
 		const { method, params, id } = command;
 		if (this.silentMethods.has(method)) return true;
 		if (this.#options.errorEventMethods?.includes(method)) {
-			this.#reply(PARSE_ERROR_EVENT);
+			this.#refuse();
 			return true;
 		}
 
@@ -390,14 +455,22 @@ export class FakePrinter implements Transport {
 		this.#send(`cmd data EXTLEN=${extLen} OK`);
 	}
 
+	/** -8201, always in a plaintext frame over Bluetooth (as seen live, whatever the mode). */
+	#refuse(): void {
+		this.#replyPath = { encryption: ENCRYPTION.none, msgSn: 0 };
+		this.#reply(PARSE_ERROR_EVENT);
+	}
+
 	#reply(reply: unknown): void {
 		this.#send(JSON.stringify(reply));
 	}
 
 	#send(text: string): void {
-		const bytes = this.#key
-			? this.bluetoothFrame(text)
-			: encoder.encode(this.#options.trailingNewline ? `${text}\n` : text);
+		const bytes = !this.#key
+			? encoder.encode(this.#options.trailingNewline ? `${text}\n` : text)
+			: this.#replyPath.encryption === ENCRYPTION.legacyRc4
+				? this.bluetoothFrame(text)
+				: this.plainFrame(text, this.#replyPath.msgSn);
 		const size = this.#options.fragmentBytes ?? bytes.length;
 		setTimeout(() => {
 			for (let offset = 0; offset < bytes.length && !this.closed; offset += size) {

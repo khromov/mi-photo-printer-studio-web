@@ -28,7 +28,11 @@ export interface Link {
 	/** False when the helper's input is full: wait for `onDrain` before writing more. */
 	write(bytes: Uint8Array): boolean;
 	onDrain(callback: () => void): void;
-	close(): void;
+	/**
+	 * Close the link. Resolves once the helper has let go of it (exited), so a new link to the
+	 * same printer does not race the old one closing; at most ~3 s, then the helper is killed.
+	 */
+	close(): Promise<void>;
 }
 
 export interface Platform {
@@ -90,7 +94,7 @@ export function describeHelperError(line: string): string {
 	const [, stage = '', detail = ''] = /^ERROR (\S+)\s*(.*)$/.exec(line) ?? [];
 	switch (stage) {
 		case 'baseband':
-			return `The printer did not respond over Bluetooth (${detail || 'timeout'}). Is it switched on and awake, in range, and not connected to a phone?`;
+			return `The printer did not respond over Bluetooth (${detail || 'timeout'}). Is it switched on (its light blinks blue while it waits for a connection), in range, and not connected to a phone?`;
 		case 'rfcomm':
 			return `The printer refused the Bluetooth channel (${detail}). Switch it off and on, then try again.`;
 		case 'address':
@@ -202,9 +206,14 @@ export function nativePlatform(baseDir: URL, platform: NodeJS.Platform = process
 				const timer = setTimeout(() => {
 					if (ready) return;
 					child.kill();
-					reject(new BridgeError('Opening the Bluetooth connection took too long. Is the printer switched on and awake?'));
+					reject(
+						new BridgeError(
+							'Opening the Bluetooth connection took too long. Is the printer switched on? Its light blinks blue while it waits for a connection.'
+						)
+					);
 				}, OPEN_TIMEOUT_MS);
 
+				const exited = new Promise<void>((done) => child.once('close', () => done()));
 				const link: Link = {
 					write: (bytes) => child.stdin.write(bytes),
 					onDrain: (callback) => void child.stdin.once('drain', callback),
@@ -212,6 +221,7 @@ export function nativePlatform(baseDir: URL, platform: NodeJS.Platform = process
 						closing = true;
 						child.stdin.end();
 						setTimeout(() => child.kill(), 3000).unref();
+						return exited;
 					}
 				};
 

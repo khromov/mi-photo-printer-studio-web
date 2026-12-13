@@ -1,12 +1,17 @@
 /**
- * Hannto's Bluetooth frame format and the legacy "encryption type 2" codec: standard RC4 keyed
- * with eight bytes taken from the printer's public Bluetooth MAC address.
+ * Hannto's Bluetooth frame format and the two ways this app fills it, both on RFCOMM channel 1
+ * of the 1S (firmware 2.1.2_0015), with no DH handshake, no BLE and no account:
  *
- * On the 1S (firmware 2.1.2_0015) type 2 is the one Classic Bluetooth path that reaches the
- * JSON dispatcher without Xiaomi registration: no account, no cloud, no DH handshake. Verified
- * live: status, device info, and printing a photo. The key is public (anyone nearby can read the
- * MAC), so this is a compatibility codec, not security: never treat it as authentication or
- * confidentiality.
+ *   plaintext  encryption type 0: the JSON as is. Only a printer that has been added to the
+ *              Xiaomi Mi Home app ("activated") takes it; one that has not answers every such
+ *              command with `event.rpt_err` -8201. The official plugin starts every connection
+ *              this way. Verified live: status, device info, and printing a photo.
+ *   legacy     encryption type 2: standard RC4 keyed with eight bytes taken from the printer's
+ *              public Bluetooth MAC address. Works whether or not the printer was added to
+ *              Mi Home. Verified live: status, device info, and printing a photo.
+ *
+ * The legacy key is public (anyone nearby can read the MAC) and plaintext has none, so neither
+ * is security: never treat either as authentication or confidentiality.
  *
  * Frame, little-endian throughout (N = body length, at most 1023):
  *
@@ -14,7 +19,7 @@
  *   1     version 0x64                 14  package total u16
  *   2     reserved 0                   16  package number u16
  *   3     channel (1 JSON, 2 file)     18  attribute u16: bits 0-9 N, 10-12 encryption, 13 split
- *   4     interactive (6 request)      20  body (N bytes, encrypted)
+ *   4     interactive (6 request)      20  body (N bytes, encrypted for type 2)
  *   5     encoding (3 JSON, 2 file)    20+N  checksum = sum(bytes 1 .. 19+N) & 0xff
  *   6     arc_msg_sn u32               21+N  0x7e end marker
  *
@@ -43,10 +48,19 @@ export const ENCRYPTION = { none: 0, legacyRc4: 2 } as const;
 export const SPLIT_FLAG = 0x2000;
 
 /**
- * Image bytes per file frame. With the 4-byte job id in front that is an 896-byte body and a
- * 918-byte frame, exactly what Hannto's SDK sends on this path.
+ * Image bytes per legacy file frame. With the 4-byte job id in front that is an 896-byte body
+ * and a 918-byte frame, exactly what Hannto's SDK sends on that path.
  */
 export const LEGACY_FILE_CHUNK = 892;
+
+/**
+ * Image bytes per plaintext file frame: the official plugin's 988. With the job id that is a
+ * 992-byte body and a 1014-byte frame.
+ */
+export const PLAIN_FILE_CHUNK = 988;
+
+/** The largest sequence number; the next one after it is 1 again. */
+const MAX_SEQUENCE = 0xffffffff;
 
 /* -------------------------------------------------------------------- MAC */
 
@@ -185,6 +199,11 @@ export function encodeFrame(fields: FrameFields): Uint8Array<ArrayBuffer> {
 	return frame;
 }
 
+/** The sequence number after `sequence`: 1 up to 0xffffffff, then 1 again. */
+export function nextSequence(sequence: number): number {
+	return Number.isInteger(sequence) && sequence >= 0 && sequence < MAX_SEQUENCE ? sequence + 1 : 1;
+}
+
 /**
  * One JSON command for the legacy path: channel 1, request, JSON encoding, a single package
  * (no split flag), `arc_msg_sn` 0, encryption type 2. The whole compact UTF-8 JSON is
@@ -211,6 +230,48 @@ export function buildLegacyJsonFrame(
 }
 
 /**
+ * One JSON command for the plaintext path: channel 1, request, JSON encoding, a single package
+ * (no split flag), encryption type 0, and `arc_msg_sn` = `msg_sn` = `sequence`, numbered the
+ * way the official plugin numbers them (it sends the same number as the JSON `id`). The body is
+ * the compact UTF-8 JSON as is: no "cmd json" prefix, no trailing newline or NUL.
+ */
+export function buildPlainJsonFrame(json: string | Uint8Array, sequence: number): Uint8Array<ArrayBuffer> {
+	return encodeFrame({
+		channel: CHANNEL.json,
+		interactive: INTERACTIVE.request,
+		encoding: ENCODING.json,
+		arcMsgSn: sequence,
+		msgSn: sequence,
+		packageTotal: 1,
+		packageNumber: 1,
+		encryption: ENCRYPTION.none,
+		split: false,
+		body: typeof json === 'string' ? new TextEncoder().encode(json) : json
+	});
+}
+
+/** Job id as uint32 LE + each `chunkSize` slice of `data`: the plain bodies of the file frames. */
+function fileBodies(jobId: number, data: Uint8Array, chunkSize: number): Uint8Array<ArrayBuffer>[] {
+	if (!isUint(jobId, 0xffffffff)) throw new RangeError(`Not a job id: ${jobId}`);
+	if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize + 4 > MAX_BODY_LENGTH) {
+		throw new RangeError(`File chunk size must be 1..${MAX_BODY_LENGTH - 4}, not ${chunkSize}.`);
+	}
+	const total = Math.ceil(data.length / chunkSize);
+	if (total === 0) throw new RangeError('There is no image data to send.');
+	if (total > 0xffff) throw new RangeError(`The image needs ${total} frames; the limit is 65535.`);
+
+	const bodies: Uint8Array<ArrayBuffer>[] = [];
+	for (let n = 1; n <= total; n++) {
+		const slice = data.subarray((n - 1) * chunkSize, n * chunkSize);
+		const body = new Uint8Array(4 + slice.length);
+		new DataView(body.buffer).setUint32(0, jobId, true);
+		body.set(slice, 4);
+		bodies.push(body);
+	}
+	return bodies;
+}
+
+/**
  * The image for job `jobId` as legacy file frames, the way Hannto's SDK sends it on this
  * path: channel 2, file encoding, split flag set, `arc_msg_sn` 0, `msg_sn` and package number
  * both counting 1..N over the whole file. Each body is RC4(job id as uint32 LE + slice), each
@@ -222,36 +283,54 @@ export function buildLegacyFileFrames(
 	key: Uint8Array,
 	chunkSize: number = LEGACY_FILE_CHUNK
 ): Uint8Array<ArrayBuffer>[] {
-	if (!isUint(jobId, 0xffffffff)) throw new RangeError(`Not a job id: ${jobId}`);
-	if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize + 4 > MAX_BODY_LENGTH) {
-		throw new RangeError(`File chunk size must be 1..${MAX_BODY_LENGTH - 4}, not ${chunkSize}.`);
-	}
-	const total = Math.ceil(data.length / chunkSize);
-	if (total === 0) throw new RangeError('There is no image data to send.');
-	if (total > 0xffff) throw new RangeError(`The image needs ${total} frames; the limit is 65535.`);
+	const bodies = fileBodies(jobId, data, chunkSize);
+	return bodies.map((body, i) =>
+		encodeFrame({
+			channel: CHANNEL.file,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.file,
+			arcMsgSn: 0,
+			msgSn: i + 1,
+			packageTotal: bodies.length,
+			packageNumber: i + 1,
+			encryption: ENCRYPTION.legacyRc4,
+			split: true,
+			body: legacyRc4(key, body)
+		})
+	);
+}
 
-	const frames: Uint8Array<ArrayBuffer>[] = [];
-	for (let n = 1; n <= total; n++) {
-		const slice = data.subarray((n - 1) * chunkSize, n * chunkSize);
-		const plain = new Uint8Array(4 + slice.length);
-		new DataView(plain.buffer).setUint32(0, jobId, true);
-		plain.set(slice, 4);
-		frames.push(
-			encodeFrame({
-				channel: CHANNEL.file,
-				interactive: INTERACTIVE.request,
-				encoding: ENCODING.file,
-				arcMsgSn: 0,
-				msgSn: n,
-				packageTotal: total,
-				packageNumber: n,
-				encryption: ENCRYPTION.legacyRc4,
-				split: true,
-				body: legacyRc4(key, plain)
-			})
-		);
-	}
-	return frames;
+/**
+ * The image for job `jobId` as plaintext file frames, the way the official plugin sends them:
+ * channel 2, file encoding, packages 1..N, the split flag only when N > 1, and `arc_msg_sn` =
+ * `msg_sn` = the connection's running sequence, one step per frame starting at
+ * `firstSequence` (the JSON commands share that counter). Each body is the job id as uint32 LE
+ * + the slice, unencrypted. The printer acknowledges none of them.
+ */
+export function buildPlainFileFrames(
+	jobId: number,
+	data: Uint8Array,
+	firstSequence: number,
+	chunkSize: number = PLAIN_FILE_CHUNK
+): Uint8Array<ArrayBuffer>[] {
+	const bodies = fileBodies(jobId, data, chunkSize);
+	let sequence = firstSequence;
+	return bodies.map((body, i) => {
+		const frame = encodeFrame({
+			channel: CHANNEL.file,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.file,
+			arcMsgSn: sequence,
+			msgSn: sequence,
+			packageTotal: bodies.length,
+			packageNumber: i + 1,
+			encryption: ENCRYPTION.none,
+			split: bodies.length > 1,
+			body
+		});
+		sequence = nextSequence(sequence);
+		return frame;
+	});
 }
 
 /* ---------------------------------------------------------------- parsing */
@@ -419,6 +498,20 @@ export function decodeLegacyResponse(frame: Frame, key: Uint8Array): Uint8Array<
 	if (frame.encryption === ENCRYPTION.legacyRc4) return legacyRc4(key, frame.body);
 	if (frame.encryption === ENCRYPTION.none) return frame.body.slice();
 	throw new FrameError(`Encryption type ${frame.encryption} is not the legacy path.`);
+}
+
+/**
+ * The body of a received plaintext (type-0) frame, without trailing NUL bytes: a C sender may
+ * leave its string terminator in, and JSON never ends in one. Any other encryption type is
+ * refused: it is not this path.
+ */
+export function decodePlainResponse(frame: Frame): Uint8Array<ArrayBuffer> {
+	if (frame.encryption !== ENCRYPTION.none) {
+		throw new FrameError(`Encryption type ${frame.encryption} is not the plaintext path.`);
+	}
+	let end = frame.body.length;
+	while (end > 0 && frame.body[end - 1] === 0) end--;
+	return frame.body.slice(0, end);
 }
 
 /** "7e 64 00 01 …", clipped, for diagnostics. */

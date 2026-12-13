@@ -16,8 +16,12 @@ export interface LogContext {
 
 const DIR_LABEL: Record<WireLogEntry['dir'], string> = { tx: 'TX', rx: 'RX', note: '··' };
 
-/** JSON members that identify one particular printer or phone. */
-const IDENTIFYING_KEYS = ['sn_pcba', 'sn_all', 'sn_alps', 'did', 'mac', 'bt-phone-mac'];
+/**
+ * JSON members that identify one particular printer or phone. `TMD_code` comes in the
+ * printer's `event.big_data` after a print, next to its `did`: a per-unit code, by all
+ * appearances, so it is treated as one.
+ */
+const IDENTIFYING_KEYS = ['sn_pcba', 'sn_all', 'sn_alps', 'did', 'mac', 'bt-phone-mac', 'TMD_code'];
 const KEY_VALUE = new RegExp(`"(${IDENTIFYING_KEYS.join('|')})"\\s*:\\s*"[^"]*"`, 'g');
 const MAC = /\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b/g;
 

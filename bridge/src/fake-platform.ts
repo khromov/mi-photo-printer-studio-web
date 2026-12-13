@@ -8,6 +8,12 @@ import { BridgeError, type Link, type PairedDevice, type Platform } from './plat
 export interface FakePlatform extends Platform {
 	/** The printer behind the most recent open(), if any. */
 	printer: FakePrinter | null;
+	/** Every printer connection opened, in order: one FakePrinter per RFCOMM link. */
+	printers: FakePrinter[];
+	/** What happened to the links, in order: "open", "close", "closed" (helper gone). */
+	events: string[];
+	/** How long a closing link's helper takes to exit. */
+	closeDelayMs: number;
 	opens: Array<{ address: string; channel: number }>;
 	/** Make the next open() fail like a sleeping printer. */
 	failNextOpen: string | null;
@@ -29,6 +35,9 @@ export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatf
 	const platform: FakePlatform = {
 		name: 'fake',
 		printer: null,
+		printers: [],
+		events: [],
+		closeDelayMs: 0,
 		opens: [],
 		failNextOpen: null,
 		backpressure: false,
@@ -48,6 +57,8 @@ export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatf
 			}
 			const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, ...printerOptions });
 			platform.printer = printer;
+			platform.printers.push(printer);
+			platform.events.push('open');
 			let closing = false;
 			printer.start(
 				(chunk) => events.data(chunk.slice()),
@@ -64,9 +75,12 @@ export function fakePlatform(printerOptions: FakePrinterOptions = {}): FakePlatf
 					drainCallbacks.push(callback);
 					platform.drainListeners = drainCallbacks.length;
 				},
-				close: () => {
+				close: async () => {
 					closing = true;
+					platform.events.push('close');
 					void printer.close();
+					await new Promise((resolve) => setTimeout(resolve, platform.closeDelayMs));
+					platform.events.push('closed');
 				}
 			};
 		}

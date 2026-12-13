@@ -46,7 +46,7 @@ describe('printer error codes', () => {
 	});
 
 	it('explains -8201 as the Bluetooth-only parse problem, most likely a wrong address', () => {
-		expect(describeErrorCode(-8201)).toMatch(/Bluetooth.*check the Bluetooth address/);
+		expect(describeErrorCode(-8201)).toMatch(/Bluetooth.*Mi Home.*check the address/);
 	});
 
 	it('does not invent a meaning for -7113', () => {

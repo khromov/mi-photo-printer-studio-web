@@ -5,12 +5,12 @@
  * writer / port reader → frame parser → client.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bluetoothWireFormat } from './bluetooth';
+import { isNotActivatedRefusal, legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH } from './config';
 import { isPrinterError } from './errors';
-import { deriveLegacyKey, buildLegacyJsonFrame } from './hannto';
+import { deriveLegacyKey, buildLegacyJsonFrame, buildPlainJsonFrame } from './hannto';
 import { PrinterClient, encodeJsonCommand } from './protocol';
-import { FakePrinter, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
+import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import {
 	WebSerialTransport,
 	isWebSerialSupported,
@@ -18,25 +18,19 @@ import {
 	type SerialPortLike
 } from './webserial';
 
-function mockPort(options: { openError?: Error; printer?: FakePrinter } = {}) {
-	const printer = options.printer ?? new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
-	let controller!: ReadableStreamDefaultController<Uint8Array>;
+/**
+ * A mock Bluetooth serial port. Every `open()` is a new RFCOMM connection: fresh streams wired
+ * to a new fake printer from `connect` (the first may be given as `printer`). `failOpens`
+ * makes that many opens fail first, as while the system still lets go of an old link.
+ */
+function mockPort(
+	options: { openError?: Error; printer?: FakePrinter; connect?: () => FakePrinter; failOpens?: number } = {}
+) {
+	const connect = options.connect ?? (() => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC }));
+	const printers: FakePrinter[] = [];
 	const written: Uint8Array[] = [];
-	const readable = new ReadableStream<Uint8Array>({
-		start(c) {
-			controller = c;
-		}
-	});
-	const writable = new WritableStream<Uint8Array>({
-		async write(chunk) {
-			written.push(chunk.slice());
-			await printer.send(chunk.slice() as Uint8Array<ArrayBuffer>);
-		}
-	});
-	printer.start(
-		(chunk) => controller.enqueue(chunk.slice()),
-		() => {}
-	);
+	let failOpens = options.failOpens ?? 0;
+	let controller!: ReadableStreamDefaultController<Uint8Array>;
 
 	const target = new EventTarget();
 	const port = Object.assign(target, {
@@ -44,8 +38,29 @@ function mockPort(options: { openError?: Error; printer?: FakePrinter } = {}) {
 		writable: null as WritableStream<Uint8Array> | null,
 		open: vi.fn(async (_options: { baudRate: number; bufferSize?: number }) => {
 			if (options.openError) throw options.openError;
-			port.readable = readable;
-			port.writable = writable;
+			if (failOpens > 0) {
+				failOpens--;
+				throw new DOMException('Failed to open serial port.', 'NetworkError');
+			}
+			const printer = printers.length === 0 && options.printer ? options.printer : connect();
+			printers.push(printer);
+			let ctl!: ReadableStreamDefaultController<Uint8Array>;
+			port.readable = new ReadableStream<Uint8Array>({
+				start(c) {
+					ctl = c;
+				}
+			});
+			controller = ctl;
+			port.writable = new WritableStream<Uint8Array>({
+				async write(chunk) {
+					written.push(chunk.slice());
+					await printer.send(chunk.slice() as Uint8Array<ArrayBuffer>);
+				}
+			});
+			printer.start(
+				(chunk) => ctl.enqueue(chunk.slice()),
+				() => {}
+			);
 		}),
 		close: vi.fn(async () => {
 			port.readable = null;
@@ -60,7 +75,7 @@ function mockPort(options: { openError?: Error; printer?: FakePrinter } = {}) {
 		controller.error(new DOMException('The device has been lost.', 'NetworkError'));
 	};
 
-	return { port, serialPort: port as unknown as SerialPortLike, printer, written, drop };
+	return { port, serialPort: port as unknown as SerialPortLike, printers, written, drop };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -158,6 +173,24 @@ describe('WebSerialTransport', () => {
 		expect(written).toHaveLength(1);
 	});
 
+	it('opens without an address: plaintext frames pass the floor, legacy ones cannot be checked and do not', async () => {
+		const { port, serialPort, written } = mockPort();
+		const transport = await WebSerialTransport.open(serialPort, null);
+		expect(port.open).toHaveBeenCalledTimes(1);
+		transport.start(() => {}, () => {});
+		const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+		await expect(
+			transport.send(buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', key))
+		).rejects.toMatchObject({ code: 'forbidden' });
+		await expect(
+			transport.send(buildPlainJsonFrame('{"method":"factory_reset","params":{},"id":1}', 1))
+		).rejects.toMatchObject({ code: 'forbidden' });
+		expect(written).toEqual([]);
+		await transport.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1));
+		expect(written).toHaveLength(1);
+		await transport.close();
+	});
+
 	it('closes cleanly: stops reading, releases the streams, closes the port, reports no error', async () => {
 		const { port, serialPort } = mockPort();
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
@@ -202,7 +235,7 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		const { serialPort, written } = mockPort();
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { rpcMs: 500 },
 			firstId: 1
 		});
@@ -212,12 +245,56 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		await client.close();
 	});
 
+	it('reaches a printer added to Mi Home in plaintext, with no address at all', async () => {
+		const { serialPort, written } = mockPort({
+			connect: () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true })
+		});
+		const transport = await WebSerialTransport.open(serialPort, null);
+		const client = new PrinterClient(transport, { wire: plainWireFormat(), timing: { rpcMs: 500 } });
+		await expect(client.getDeviceInfo()).resolves.toEqual({ ...SAMPLE_DEVICE_INFO, mac: TEST_BLUETOOTH_MAC });
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(written.map((bytes) => bytes.length)).toEqual([75, 66]);
+		await client.close();
+	});
+
+	it('after a plaintext refusal, reopens the same port: a fresh link, legacy from its first frame', async () => {
+		const { serialPort, port, printers } = mockPort();
+		const probe = new PrinterClient(await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC), {
+			wire: plainWireFormat(),
+			timing: { rpcMs: 500 }
+		});
+		expect(isNotActivatedRefusal(await probe.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
+		await probe.close();
+		expect(port.close).toHaveBeenCalledTimes(1);
+
+		const transport = await WebSerialTransport.reopen(serialPort, TEST_BLUETOOTH_MAC);
+		const client = new PrinterClient(transport, { wire: legacyWireFormat(TEST_BLUETOOTH_MAC), timing: { rpcMs: 500 } });
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(port.open).toHaveBeenCalledTimes(2);
+		expect(printers.map((printer) => printer.bluetoothFrames.map((frame) => frame.encryption))).toEqual([[0], [2]]);
+		await client.close();
+	});
+
+	it('reopening retries an open that fails while the old link is let go, then gives up', async () => {
+		const { serialPort, port } = mockPort({ failOpens: 2 });
+		const transport = await WebSerialTransport.reopen(serialPort, TEST_BLUETOOTH_MAC, { retryMs: 5 });
+		expect(port.open).toHaveBeenCalledTimes(3);
+		await transport.close();
+
+		const stuck = mockPort({ failOpens: 1000 });
+		const error = await WebSerialTransport.reopen(stuck.serialPort, TEST_BLUETOOTH_MAC, { timeoutMs: 50, retryMs: 5 }).catch(
+			(e: unknown) => e
+		);
+		expect(isPrinterError(error, 'transport')).toBe(true);
+		expect(stuck.port.open.mock.calls.length).toBeGreaterThan(1);
+	});
+
 	it('loses the connection cleanly when the link drops mid-request', async () => {
 		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, silentMethods: ['mixed_status'] });
 		const { serialPort, drop } = mockPort({ printer });
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { rpcMs: 2000 }
 		});
 		const onClose = vi.fn();

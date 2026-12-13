@@ -1,14 +1,28 @@
 /**
- * PrinterClient over the legacy Bluetooth wire, against the fake printer in Bluetooth mode
- * (type-2 frames both ways). Nothing here touches a real port. The address is the made-up
- * TEST_BLUETOOTH_MAC.
+ * PrinterClient over the Bluetooth wires, against the fake printer in Bluetooth mode: legacy
+ * (type-2 frames both ways) and plaintext (type 0, a printer added to Mi Home), each on a link
+ * of its own, since the printer fixes a link's mode with its first frame. Nothing here touches
+ * a real port. The address is the made-up TEST_BLUETOOTH_MAC.
  */
 import { describe, expect, it } from 'vitest';
-import { bluetoothWireFormat } from './bluetooth';
+import { NOT_ACTIVATED_CODE, isNotActivatedRefusal, legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH, JOB } from './config';
-import { isPrinterError } from './errors';
-import { CHANNEL, ENCRYPTION, encodeFrame, parseFrames } from './hannto';
-import { PrinterClient } from './protocol';
+import { PrinterError, isPrinterError } from './errors';
+import { assertSafeBluetoothFrames } from './guard';
+import {
+	CHANNEL,
+	ENCODING,
+	ENCRYPTION,
+	FrameReader,
+	INTERACTIVE,
+	buildLegacyJsonFrame,
+	buildPlainJsonFrame,
+	decodeLegacyResponse,
+	deriveLegacyKey,
+	encodeFrame,
+	parseFrames
+} from './hannto';
+import { PrinterClient, type WireFormat } from './protocol';
 import type { Transport } from './transport';
 import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import type { WireLogEntry } from './types';
@@ -22,6 +36,16 @@ function jpeg(size: number): Uint8Array {
 	return data;
 }
 
+/** Deliver `bytes` from the printer right after it takes the next write, before any reply. */
+function injectAfterNextSend(printer: FakePrinter, bytes: Uint8Array): void {
+	const send = printer.send.bind(printer);
+	printer.send = async (data) => {
+		printer.send = send;
+		await send(data);
+		printer.inject(bytes);
+	};
+}
+
 function setup(
 	options: ConstructorParameters<typeof FakePrinter>[0] = {},
 	clientMac = TEST_BLUETOOTH_MAC
@@ -29,7 +53,7 @@ function setup(
 	const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, ...options });
 	const log: WireLogEntry[] = [];
 	const client = new PrinterClient(printer, {
-		wire: bluetoothWireFormat(clientMac),
+		wire: legacyWireFormat(clientMac),
 		timing: FAST,
 		firstId: 1,
 		log: (entry) => log.push(entry)
@@ -58,7 +82,7 @@ describe('PrinterClient over Bluetooth', () => {
 	it('numbers frames, correlates ids, and reads the other verified commands', async () => {
 		const { printer, client } = setup();
 		await client.getStatus();
-		await expect(client.getDeviceInfo()).resolves.toEqual(SAMPLE_DEVICE_INFO);
+		await expect(client.getDeviceInfo()).resolves.toEqual({ ...SAMPLE_DEVICE_INFO, mac: TEST_BLUETOOTH_MAC });
 		await client.refreshSettings();
 		const ids = printer.commands.map((command) => command.id);
 		expect(ids.length).toBeGreaterThan(2);
@@ -91,15 +115,36 @@ describe('PrinterClient over Bluetooth', () => {
 	});
 
 	it('with the wrong address, fails at once and says to check the address', async () => {
-		// The printer cannot decrypt the command and answers -8201, under its own key, which the
-		// client cannot decrypt either.
-		const { printer, client, log } = setup({}, OTHER_MAC);
+		// The printer cannot decrypt the command and refuses it with a plaintext -8201 (seen live).
+		const { printer, client } = setup({}, OTHER_MAC);
 		const started = Date.now();
+		const error = await client.getStatus().catch((e: unknown) => e);
+		expect(isPrinterError(error, 'rpc')).toBe(true);
+		expect((error as Error).message).toMatch(/-8201.*check the address/);
+		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
+		expect(printer.commands).toEqual([]);
+	});
+
+	it('fails at once on a first reply that does not decrypt, and says to check the address', async () => {
+		const { printer, client, log } = setup({ silentMethods: ['mixed_status'] });
+		injectAfterNextSend(
+			printer,
+			encodeFrame({
+				channel: CHANNEL.json,
+				interactive: INTERACTIVE.response,
+				encoding: ENCODING.json,
+				arcMsgSn: 0,
+				msgSn: 0,
+				packageTotal: 1,
+				packageNumber: 1,
+				encryption: ENCRYPTION.legacyRc4,
+				split: false,
+				body: Uint8Array.from({ length: 40 }, (_, i) => (i * 97 + 13) & 0xff)
+			})
+		);
 		const error = await client.getStatus().catch((e: unknown) => e);
 		expect(isPrinterError(error, 'unexpected-reply')).toBe(true);
 		expect((error as Error).message).toMatch(/could not be decrypted.*Check the Bluetooth address/);
-		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
-		expect(printer.commands).toEqual([]);
 		expect(log.some((entry) => /unreadable frame/.test(entry.text))).toBe(true);
 	});
 
@@ -177,7 +222,7 @@ describe('PrinterClient over Bluetooth', () => {
 					onData(head ? Uint8Array.from([...head, ...chunk]) : chunk);
 				}, onClose)
 		};
-		const client = new PrinterClient(joined, { wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC), timing: FAST, firstId: 1 });
+		const client = new PrinterClient(joined, { wire: legacyWireFormat(TEST_BLUETOOTH_MAC), timing: FAST, firstId: 1 });
 		const result = client.print(jpeg(3000), (progress) => {
 			if (progress.phase === 'printing' && !prefix) {
 				prefix = printer.bluetoothFrame('{"method":"event.rpt_err","params":{"code":-7104,"message":"jam"}}');
@@ -216,14 +261,14 @@ describe('Bluetooth pacing', () => {
 	}
 
 	it('gives Bluetooth writes their own, longer timeout than USB', () => {
-		expect(bluetoothWireFormat(TEST_BLUETOOTH_MAC).writeTimeoutMs).toBe(BLUETOOTH.writeTimeoutMs);
+		expect(legacyWireFormat(TEST_BLUETOOTH_MAC).writeTimeoutMs).toBe(BLUETOOTH.writeTimeoutMs);
 		expect(BLUETOOTH.writeTimeoutMs).toBeGreaterThan(10000);
 	});
 
 	it('uses the wire format timeout for a write the printer never takes', async () => {
 		const printer = slowPrinter(4, null);
 		const client = new PrinterClient(printer, {
-			wire: { ...bluetoothWireFormat(TEST_BLUETOOTH_MAC), writeTimeoutMs: 80 },
+			wire: { ...legacyWireFormat(TEST_BLUETOOTH_MAC), writeTimeoutMs: 80 },
 			timing: { ...FAST, writeMs: 60000 },
 			firstId: 1
 		});
@@ -237,7 +282,7 @@ describe('Bluetooth pacing', () => {
 		const printer = slowPrinter(3, 60);
 		const log: WireLogEntry[] = [];
 		const client = new PrinterClient(printer, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { ...FAST, slowWriteNoteMs: 40, ackSettleMs: 5 },
 			firstId: 1,
 			log: (entry) => log.push(entry)
@@ -266,7 +311,7 @@ describe('printing over Bluetooth', () => {
 		});
 
 		const frames = printer.fileFrames;
-		const total = Math.ceil(5000 / BLUETOOTH.fileChunkSize);
+		const total = Math.ceil(5000 / BLUETOOTH.legacyFileChunkSize);
 		expect(frames).toHaveLength(total);
 		frames.forEach(({ frame, jobId }, i) => {
 			expect(jobId).toBe(42);
@@ -292,9 +337,269 @@ describe('printing over Bluetooth', () => {
 		const error = await client.print(jpeg(20000)).catch((e: unknown) => e);
 		expect(isPrinterError(error, 'rpc')).toBe(true);
 		expect((error as Error).message).toMatch(/-8005.*nothing was cancelled/);
-		expect(printer.fileFrames.length).toBeLessThan(Math.ceil(20000 / BLUETOOTH.fileChunkSize));
+		expect(printer.fileFrames.length).toBeLessThan(Math.ceil(20000 / BLUETOOTH.legacyFileChunkSize));
 		const methods = printer.commands.map((command) => command.method);
 		expect(methods).not.toContain('cancel_job');
 		expect(methods).not.toContain('resume_printer');
+	});
+});
+
+describe('PrinterClient over Bluetooth plaintext (a printer added to Mi Home)', () => {
+	function plainSetup(options: ConstructorParameters<typeof FakePrinter>[0] = {}) {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true, ...options });
+		const log: WireLogEntry[] = [];
+		const client = new PrinterClient(printer, {
+			wire: plainWireFormat(),
+			timing: FAST,
+			firstId: 5000,
+			log: (entry) => log.push(entry)
+		});
+		return { printer, client, log };
+	}
+
+	it('sends device_info as one type-0 frame whose id, msg_sn and arc_msg_sn are all 1', async () => {
+		const { printer, client, log } = plainSetup();
+		await expect(client.getDeviceInfo()).resolves.toEqual({ ...SAMPLE_DEVICE_INFO, mac: TEST_BLUETOOTH_MAC });
+		expect(printer.commands).toEqual([{ method: 'get_prop', params: ['device_info'], id: 1 }]);
+		expect(printer.bluetoothFrames[0]).toMatchObject({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.json,
+			encryption: ENCRYPTION.none,
+			arcMsgSn: 1,
+			msgSn: 1,
+			packageTotal: 1,
+			packageNumber: 1,
+			split: false
+		});
+		expect(new TextDecoder().decode(printer.bluetoothFrames[0].body)).toBe(
+			'{"method":"get_prop","params":["device_info"],"id":1}'
+		);
+		expect(log.some((entry) => entry.dir === 'tx' && entry.text.startsWith('bt plain {"method":"get_prop"'))).toBe(true);
+	});
+
+	it('numbers every request with one running sequence, used as the JSON id too', async () => {
+		const { printer, client } = plainSetup();
+		await client.getDeviceInfo();
+		await client.getStatus();
+		await client.refreshSettings();
+		const ids = printer.commands.map((command) => command.id);
+		expect(ids).toEqual(ids.map((_, i) => i + 1));
+		expect(printer.bluetoothFrames.map((frame) => [frame.arcMsgSn, frame.msgSn])).toEqual(ids.map((id) => [id, id]));
+	});
+
+	it('reads replies that end in NUL bytes, and replies in pieces', async () => {
+		await expect(plainSetup({ nulTerminatedReplies: true }).client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		await expect(plainSetup({ fragmentBytes: 7 }).client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+	});
+
+	it('only notes a frame it cannot read (no address to blame): the request times out', async () => {
+		const { printer, client, log } = plainSetup({ silentMethods: ['mixed_status'] });
+		const pending = client.getStatus();
+		// Something encrypted (an AES type), which this path cannot read.
+		printer.inject(
+			encodeFrame({
+				channel: CHANNEL.json,
+				interactive: INTERACTIVE.response,
+				encoding: ENCODING.json,
+				arcMsgSn: 1,
+				msgSn: 1,
+				packageTotal: 1,
+				packageNumber: 1,
+				encryption: 5,
+				split: false,
+				body: Uint8Array.from({ length: 32 }, (_, i) => (i * 97 + 13) & 0xff)
+			})
+		);
+		await expect(pending).rejects.toMatchObject({ code: 'timeout' });
+		expect(log.some((entry) => entry.dir === 'note' && /unreadable frame.*encryption 5/.test(entry.text))).toBe(true);
+	});
+
+	it('prints: 988-byte chunks, the sequence running on through the file frames, three per write', async () => {
+		const { printer, client } = plainSetup({ jobId: 14, jobStates: ['printing', 'finished'] });
+		const image = jpeg(10000);
+		const result = await client.print(image);
+
+		const methods = printer.commands.map((command) => command.method);
+		expect(methods.slice(0, 2)).toEqual(['mixed_status', 'print_job']);
+		expect(printer.commands[1]).toMatchObject({
+			params: { ...JOB, channel: BLUETOOTH.printJobChannel, file_size: 10000 },
+			id: 2
+		});
+
+		const total = Math.ceil(10000 / BLUETOOTH.plainFileChunkSize);
+		expect(total).toBe(11);
+		const frames = printer.fileFrames;
+		expect(frames).toHaveLength(total);
+		frames.forEach(({ frame, jobId, payload }, i) => {
+			expect(jobId).toBe(14);
+			expect(frame).toMatchObject({
+				channel: CHANNEL.file,
+				interactive: INTERACTIVE.request,
+				encoding: ENCODING.file,
+				encryption: ENCRYPTION.none,
+				split: true,
+				packageTotal: total,
+				packageNumber: i + 1,
+				// mixed_status was 1, print_job 2: the file frames take 3..13.
+				msgSn: 3 + i,
+				arcMsgSn: 3 + i
+			});
+			expect(payload.length).toBe(i < total - 1 ? 988 : 10000 - 988 * (total - 1));
+			expect(frame.body.length).toBe(payload.length + 4);
+		});
+		expect(printer.receivedImage).toEqual(image);
+
+		// job_info carries on after the last file frame.
+		const polls = printer.commands.filter((command) => command.method === 'job_info');
+		expect(polls[0]).toMatchObject({ params: [14], id: 3 + total });
+
+		// Three frames to a write; the writes are exactly what the floor lets through.
+		const writes = printer.frames.filter((bytes) => parseFrames(bytes)[0].channel === CHANNEL.file);
+		expect(writes.map((bytes) => parseFrames(bytes).length)).toEqual([3, 3, 3, 2]);
+		expect(result).toMatchObject({ jobId: 14, jobState: 'finished', bytes: 10000, chunks: 4 });
+		for (const bytes of printer.frames) expect(() => assertSafeBluetoothFrames(bytes, null)).not.toThrow();
+	});
+
+	it('handles job_info answered as a list, the way the 1S answers it', async () => {
+		const { printer, client } = plainSetup({ jobId: 3, jobStates: ['downloading', 'printing', 'finished'] });
+		const states: Array<string | null> = [];
+		await client.print(jpeg(500), (progress) => {
+			if (progress.phase === 'printing') states.push(progress.jobState);
+		});
+		expect(states).toEqual(['downloading', 'printing', 'finished']);
+		// A one-frame image: no split flag.
+		expect(printer.fileFrames).toHaveLength(1);
+		expect(printer.fileFrames[0].frame.split).toBe(false);
+	});
+
+	it('stops the transfer at the first error report and cancels nothing', async () => {
+		const { printer, client } = plainSetup({ errorEventAfterFileFrames: 3 });
+		const error = await client.print(jpeg(20000)).catch((e: unknown) => e);
+		expect((error as Error).message).toMatch(/-8005.*nothing was cancelled/);
+		expect(printer.commands.map((command) => command.method)).not.toContain('cancel_job');
+	});
+});
+
+describe('one mode per link: plaintext and legacy never share one', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const plainStatus = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
+	const plainDeviceInfo = buildPlainJsonFrame('{"method":"get_prop","params":["device_info"],"id":2}', 2);
+	const legacyStatus = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":3}', key, 1);
+	const wrongKeyStatus = buildLegacyJsonFrame(
+		'{"method":"mixed_status","params":{},"id":4}',
+		deriveLegacyKey(OTHER_MAC),
+		1
+	);
+
+	/** Send `frames` to one fake connection, in order; what came back to each, and how. */
+	async function exchange(printer: FakePrinter, frames: Uint8Array<ArrayBuffer>[]) {
+		const reader = new FrameReader();
+		const answers: Array<{ encryption: number; json: Record<string, unknown> }> = [];
+		printer.start(
+			(chunk) => {
+				for (const event of reader.push(chunk)) {
+					if (event.kind !== 'frame') continue;
+					const body = decodeLegacyResponse(event.frame, key);
+					answers.push({ encryption: event.frame.encryption, json: JSON.parse(new TextDecoder().decode(body)) });
+				}
+			},
+			() => {}
+		);
+		const out: Array<'answered' | 'refused' | 'silent'> = [];
+		for (const frame of frames) {
+			const before = answers.length;
+			await printer.send(frame);
+			const answer = answers[before];
+			if (!answer) out.push('silent');
+			else if (answer.json.method === 'event.rpt_err') {
+				// Every refusal, whatever the mode or the reason, is a plaintext -8201.
+				expect(answer).toMatchObject({ encryption: ENCRYPTION.none, json: { params: { code: -8201 } } });
+				out.push('refused');
+			} else out.push('answered');
+		}
+		return out;
+	}
+
+	it('the fake printer locks each link to the mode of its first frame, as the 1S does', async () => {
+		const activated = () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true });
+		// Seen live on a 1S added to Mi Home, one fresh link each:
+		expect(await exchange(activated(), [plainStatus, legacyStatus, plainStatus])).toEqual([
+			'answered',
+			'refused',
+			'answered'
+		]);
+		expect(await exchange(activated(), [wrongKeyStatus, plainStatus, legacyStatus, plainDeviceInfo])).toEqual([
+			'refused',
+			'refused',
+			'answered',
+			'refused'
+		]);
+		// Nothing carries over to the next link.
+		expect(await exchange(activated(), [plainStatus])).toEqual(['answered']);
+		// Not added to Mi Home: plaintext is refused, and it still claims the link.
+		const unactivated = () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
+		expect(await exchange(unactivated(), [plainDeviceInfo, legacyStatus])).toEqual(['refused', 'refused']);
+		expect(await exchange(unactivated(), [legacyStatus, plainStatus])).toEqual(['answered', 'refused']);
+	});
+
+	/** The fallback this app used to have: legacy on the link the plaintext probe used. */
+	function sameLinkSwitch(): WireFormat & { toLegacy(): void } {
+		let current = plainWireFormat();
+		return {
+			link: 'bluetooth',
+			errorEvents: true,
+			get job() {
+				return current.job;
+			},
+			get commandLabel() {
+				return current.commandLabel;
+			},
+			get nextId() {
+				return current.nextId;
+			},
+			command: (method, params, id) => current.command(method, params, id),
+			receive: (chunk) => current.receive(chunk),
+			imageWrites: (jobId, jpeg) => current.imageWrites(jobId, jpeg),
+			toLegacy: () => (current = legacyWireFormat(TEST_BLUETOOTH_MAC))
+		};
+	}
+
+	for (const silentToPlaintext of [false, true]) {
+		const how = silentToPlaintext ? 'a silent probe' : 'a -8201 to the probe';
+
+		it(`after ${how}, legacy on the same link is refused; a fresh link in legacy works`, async () => {
+			const options = { bluetoothMac: TEST_BLUETOOTH_MAC, silentToPlaintext };
+			const wire = sameLinkSwitch();
+			const sameLink = new PrinterClient(new FakePrinter(options), { wire, timing: FAST });
+			const probe = await sameLink.getDeviceInfo().catch((e: unknown) => e);
+			expect(isPrinterError(probe, silentToPlaintext ? 'timeout' : 'rpc')).toBe(true);
+			wire.toLegacy();
+			const refused = await sameLink.getStatus().catch((e: unknown) => e);
+			expect(isNotActivatedRefusal(refused)).toBe(true);
+
+			const fresh = new PrinterClient(new FakePrinter(options), { wire: legacyWireFormat(TEST_BLUETOOTH_MAC), timing: FAST });
+			await expect(fresh.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+			await expect(fresh.print(jpeg(3000))).resolves.toMatchObject({ jobState: 'finished' });
+		});
+	}
+
+	it('an unactivated printer refuses the plaintext probe at once, readably', async () => {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
+		const client = new PrinterClient(printer, { wire: plainWireFormat(), timing: FAST });
+		const started = Date.now();
+		expect(isNotActivatedRefusal(await client.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
+		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
+		expect(printer.commands).toEqual([]); // the printer did not take it
+	});
+
+	it('tells the -8201 refusal apart from every other failure', () => {
+		const event = (code: number) => ({ method: 'event.rpt_err', params: { code, message: 'x' } });
+		expect(NOT_ACTIVATED_CODE).toBe(-8201);
+		expect(isNotActivatedRefusal(new PrinterError('rpc', 'rejected', event(-8201)))).toBe(true);
+		expect(isNotActivatedRefusal(new PrinterError('rpc', 'rejected', event(-8005)))).toBe(false);
+		expect(isNotActivatedRefusal(new PrinterError('rpc', 'rejected', { error: { code: -8201 }, id: 1 }))).toBe(false);
+		expect(isNotActivatedRefusal(new PrinterError('timeout', 'silence', event(-8201)))).toBe(false);
+		expect(isNotActivatedRefusal(new Error('-8201'))).toBe(false);
 	});
 });

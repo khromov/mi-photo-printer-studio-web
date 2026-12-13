@@ -9,9 +9,10 @@
  *     as `help`, `bt …`, `producttest`, `otp`): only "cmd json" and "cmd data" frames pass
  *   - a `job_type` other than 0 (job_type 100 is a firmware upload)
  *
- * Over Bluetooth the Web Serial transport runs every write through `assertSafeLegacyFrames`
- * instead: only well-formed legacy (type-2) Hannto frames, JSON commands on channel 1 and image
- * data on channel 2, and the decrypted command inside gets exactly the same checks.
+ * Over Bluetooth the Web Serial and bridge transports (and the bridge itself) run every write
+ * through `assertSafeBluetoothFrames` instead: only well-formed plaintext (type 0) or legacy
+ * (type 2) Hannto frames, JSON commands on channel 1 and image data on channel 2, and the
+ * command inside (decrypted, for type 2) gets exactly the same checks.
  *
  * This is a denylist, not the policy. The policy (which commands are sent at all) is the
  * allowlist in protocol.ts plus the `status: 'verified'` gate of the settings registry.
@@ -165,30 +166,58 @@ export function assertSafeFrame(frame: Uint8Array): void {
 
 /* ---------------------------------------------------------------- Bluetooth */
 
-function assertLegacyFrame(frame: Frame, key: Uint8Array): void {
+/**
+ * What each Bluetooth path may send, beyond the shape both share:
+ *
+ *   plaintext (type 0)  arc_msg_sn = msg_sn on every frame (one running sequence, as the
+ *                       official plugin sends it); file frames split only when N > 1
+ *   legacy (type 2)     arc_msg_sn 0 on every frame (as Hannto's SDK sends it); file frames
+ *                       always split; the body is RC4 under the address's key
+ */
+const BLUETOOTH_PATHS = {
+	[ENCRYPTION.none]: { name: 'plaintext', maxFileBody: BLUETOOTH.plainFileChunkSize + 4 },
+	[ENCRYPTION.legacyRc4]: { name: 'legacy', maxFileBody: BLUETOOTH.legacyFileChunkSize + 4 }
+} as const;
+
+function assertBluetoothFrame(frame: Frame, key: Uint8Array | null): void {
 	const where = `channel ${frame.channel}`;
-	if (frame.encryption !== ENCRYPTION.legacyRc4) {
-		refuse(`a Bluetooth frame with encryption type ${frame.encryption} (only the legacy type 2 is sent)`);
+	const plain = frame.encryption === ENCRYPTION.none;
+	if (!plain && frame.encryption !== ENCRYPTION.legacyRc4) {
+		// 1 and 3 to 7 belong to the registration-gated DH/AES path (and token modes).
+		refuse(`a Bluetooth frame with encryption type ${frame.encryption} (only plaintext 0 and legacy 2 are sent)`);
 	}
+	const path = BLUETOOTH_PATHS[frame.encryption as 0 | 2];
+	if (!plain && key === null) refuse('a legacy Bluetooth frame without the printer address to check it with');
 	if (frame.interactive !== INTERACTIVE.request) refuse(`a Bluetooth ${where} frame that is not a request`);
 	if (frame.raw[2] !== 0 || (frame.attribute & 0xc000) !== 0) refuse('a Bluetooth frame with reserved bits set');
+	if (plain ? frame.arcMsgSn !== frame.msgSn : frame.arcMsgSn !== 0) {
+		refuse(
+			`a ${path.name} Bluetooth frame with arc_msg_sn ${frame.arcMsgSn} ` +
+				`(${plain ? 'it must equal msg_sn' : 'it must be 0'})`
+		);
+	}
 
 	if (frame.channel === CHANNEL.json) {
 		if (frame.encoding !== ENCODING.json) refuse('a Bluetooth JSON frame without JSON encoding');
-		if (frame.split || frame.packageTotal !== 1 || frame.packageNumber !== 1 || frame.arcMsgSn !== 0) {
+		if (frame.split || frame.packageTotal !== 1 || frame.packageNumber !== 1) {
 			refuse('a Bluetooth JSON command that is not a single package');
 		}
-		assertSafeJsonCommand(decodeLegacyResponse(frame, key), 'Bluetooth JSON command');
+		// The printer reads a plaintext body as it stands: no NUL or anything else may trail it.
+		const body = plain ? frame.body : decodeLegacyResponse(frame, key as Uint8Array);
+		assertSafeJsonCommand(body, `${path.name} Bluetooth JSON command`);
 		return;
 	}
 
 	if (frame.channel === CHANNEL.file) {
 		if (frame.encoding !== ENCODING.file) refuse('a Bluetooth file frame without file encoding');
-		if (!frame.split || frame.packageNumber < 1 || frame.packageNumber > frame.packageTotal) {
+		if (frame.packageNumber < 1 || frame.packageNumber > frame.packageTotal) {
 			refuse('a Bluetooth file frame with impossible package numbers');
 		}
-		if (frame.body.length < 5 || frame.body.length > BLUETOOTH.fileChunkSize + 4) {
-			refuse(`a Bluetooth file frame with a ${frame.body.length}-byte body`);
+		if (frame.split !== (plain ? frame.packageTotal > 1 : true)) {
+			refuse(`a ${path.name} Bluetooth file frame with the split flag ${frame.split ? 'set' : 'clear'}`);
+		}
+		if (frame.body.length < 5 || frame.body.length > path.maxFileBody) {
+			refuse(`a ${path.name} Bluetooth file frame with a ${frame.body.length}-byte body`);
 		}
 		return;
 	}
@@ -198,12 +227,17 @@ function assertLegacyFrame(frame: Frame, key: Uint8Array): void {
 }
 
 /**
- * Throws a `forbidden` PrinterError unless `bytes` is nothing but whole, well-formed legacy
- * (type-2) Hannto frames: a JSON command on channel 1, whose decrypted body passes exactly the
- * checks a USB "cmd json" frame gets, or image data on channel 2. `key` is the legacy key of
- * the printer the transport is talking to.
+ * Throws a `forbidden` PrinterError unless `bytes` is nothing but whole, well-formed Hannto
+ * frames of the two paths this app speaks: plaintext (type 0) or legacy (type 2), each either a
+ * JSON command on channel 1, whose body (decrypted, for type 2) passes exactly the checks a USB
+ * "cmd json" frame gets, or image data on channel 2. Each frame is checked on its own: the
+ * printer itself refuses a frame of the other mode on a link (bluetooth.ts), so keeping a link
+ * to one mode is the wires' job, not this floor's.
+ *
+ * `key` is the legacy key of the printer the transport is talking to, or null when its address
+ * is not known: then every legacy frame is refused, since there is no way to read it.
  */
-export function assertSafeLegacyFrames(bytes: Uint8Array, key: Uint8Array): void {
+export function assertSafeBluetoothFrames(bytes: Uint8Array, key: Uint8Array | null): void {
 	let frames: Frame[];
 	try {
 		frames = parseFrames(bytes);
@@ -211,5 +245,5 @@ export function assertSafeLegacyFrames(bytes: Uint8Array, key: Uint8Array): void
 		refuse(`malformed Bluetooth frames (${error instanceof Error ? error.message : String(error)})`);
 	}
 	if (frames.length === 0) refuse('an empty Bluetooth write');
-	for (const frame of frames) assertLegacyFrame(frame, key);
+	for (const frame of frames) assertBluetoothFrame(frame, key);
 }

@@ -5,20 +5,23 @@
  *
  *   BridgeSession.connect()  → hello      is the bridge running?
  *   session.list()           → printers   paired photo printers, with their addresses
- *   session.open(address)    → opened     a Transport: legacy frames out, printer bytes in
+ *   session.open(address)    → opened     a Transport: Hannto frames out, printer bytes in
+ *   session.reopen(address)  → a fresh link to the same printer, through a new session
  *
  * The address comes from the pairing, so the user never types it. Every frame is checked by
- * `assertSafeLegacyFrames` here, and again by the bridge.
+ * `assertSafeBluetoothFrames` here, and again by the bridge. Bridges before 0.2.0 refuse
+ * plaintext frames (`session.plaintext` says whether this one takes them).
  */
 import {
 	BRIDGE,
+	bridgeTakesPlaintext,
 	parseBridgeEvent,
 	type BridgeEvent,
 	type BridgeRequest,
 	type PairedPrinter
 } from './bridge-protocol';
 import { PrinterError } from './errors';
-import { assertSafeLegacyFrames } from './guard';
+import { assertSafeBluetoothFrames } from './guard';
 import { deriveLegacyKey } from './hannto';
 import type { Transport } from './transport';
 
@@ -32,6 +35,19 @@ export interface BridgeSessionOptions {
 	listTimeoutMs?: number;
 	/** Waking a sleeping printer's Bluetooth link can take ~20 s before the OS gives up. */
 	openTimeoutMs?: number;
+	/** reopen: how long to keep asking while the bridge is still closing the old link. */
+	busyTimeoutMs?: number;
+	/** reopen: the pause between those asks. */
+	busyRetryMs?: number;
+}
+
+/** How long `reopen` waits for the old session's socket to close before going on anyway. */
+const CLOSE_WAIT_MS = 3000;
+
+/** True if the bridge answered an open with `busy`: the printer is held, the session usable. */
+export function isBridgeBusy(error: unknown): boolean {
+	const event = error instanceof PrinterError ? (error.detail as BridgeEvent | undefined) : undefined;
+	return event?.type === 'error' && event.code === 'busy';
 }
 
 /**
@@ -54,10 +70,14 @@ export class BridgeSession {
 	#early: Uint8Array[] = [];
 	#closed = false;
 	#version = '';
+	/** Resolves once the socket has closed (the bridge has seen the session end). */
+	readonly #socketClosed: Promise<void>;
+	#onSocketClosed: () => void = () => {};
 
 	private constructor(ws: WebSocket, options: BridgeSessionOptions) {
 		this.#ws = ws;
 		this.#options = options;
+		this.#socketClosed = new Promise((resolve) => (this.#onSocketClosed = resolve));
 		ws.binaryType = 'arraybuffer';
 		ws.onmessage = (message: MessageEvent) => {
 			if (typeof message.data === 'string') {
@@ -71,6 +91,7 @@ export class BridgeSession {
 		};
 		ws.onclose = (event: CloseEvent) => {
 			this.#closed = true;
+			this.#onSocketClosed();
 			const reason = event.reason || (event.code === 1006 ? 'the bridge went away' : `code ${event.code}`);
 			this.#event({ type: 'closed', reason });
 		};
@@ -105,6 +126,14 @@ export class BridgeSession {
 		return this.#version;
 	}
 
+	/**
+	 * This bridge passes plaintext (type 0) frames. An older one ends the session on the first
+	 * such frame, so the app must not send one: it uses the legacy path there.
+	 */
+	get plaintext(): boolean {
+		return bridgeTakesPlaintext(this.#version);
+	}
+
 	/** Photo printers paired with this computer. */
 	async list(): Promise<PairedPrinter[]> {
 		this.#send({ type: 'list' });
@@ -120,13 +149,41 @@ export class BridgeSession {
 		const event = await this.#wait(
 			['opened', 'error', 'closed'],
 			this.#options.openTimeoutMs ?? 45000,
-			'Opening the Bluetooth connection took too long. Is the printer switched on and awake?'
+			'Opening the Bluetooth connection took too long. Is the printer switched on? Its light blinks blue while it waits for a connection.'
 		);
 		if (event.type !== 'opened') throw this.#failure(event);
 		const transport = new BridgeTransport(this.#ws, key, () => this.close());
 		this.#transport = transport;
 		for (const bytes of this.#early.splice(0)) transport.receive(bytes);
 		return transport;
+	}
+
+	/**
+	 * A fresh link to `address`, for when this session's link must not be used again (the
+	 * printer fixes each link's mode with its first frame). The bridge takes one open per
+	 * session, so this closes this session (and its link), waits until the bridge has seen it
+	 * close, and opens through a new session. The bridge frees the printer only once the old
+	 * link's helper has let go, answering `busy` until then: that is retried for a while.
+	 */
+	async reopen(
+		address: string,
+		channel: number = BRIDGE.defaultChannel
+	): Promise<{ session: BridgeSession; transport: BridgeTransport }> {
+		this.close();
+		await Promise.race([this.#socketClosed, new Promise((resolve) => setTimeout(resolve, CLOSE_WAIT_MS))]);
+		const session = await BridgeSession.connect(this.#options);
+		const deadline = Date.now() + (this.#options.busyTimeoutMs ?? 10000);
+		for (;;) {
+			try {
+				return { session, transport: await session.open(address, channel) };
+			} catch (error) {
+				if (!isBridgeBusy(error) || Date.now() >= deadline) {
+					session.close();
+					throw error;
+				}
+				await new Promise((resolve) => setTimeout(resolve, this.#options.busyRetryMs ?? 250));
+			}
+		}
 	}
 
 	close(): void {
@@ -212,7 +269,7 @@ export class BridgeTransport implements Transport {
 	}
 
 	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
-		assertSafeLegacyFrames(data, this.#key);
+		assertSafeBluetoothFrames(data, this.#key);
 		if (this.#closing || this.#ended || this.#ws.readyState !== WebSocket.OPEN) {
 			throw new PrinterError('closed', 'The printer is no longer connected.');
 		}

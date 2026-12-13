@@ -8,9 +8,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
 import {
 	CHANNEL,
+	ENCRYPTION,
 	buildLegacyJsonFrame,
+	buildPlainFileFrames,
+	buildPlainJsonFrame,
 	decodeLegacyResponse,
+	decodePlainResponse,
 	deriveLegacyKey,
+	encodeFrame,
 	parseFrames
 } from '../../src/lib/printer/hannto';
 import { encodeJsonCommand } from '../../src/lib/printer/protocol';
@@ -159,6 +164,49 @@ describe('a session', () => {
 		client.ws.close();
 	});
 
+	it('relays plaintext frames too, for a printer added to Mi Home', async () => {
+		const { port, platform } = await start(fakePlatform({ activated: true }));
+		const client = openClient(port);
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await client.next('opened');
+
+		client.ws.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1));
+		const [reply] = await client.binary(1);
+		const [frame] = parseFrames(reply);
+		expect(frame.encryption).toBe(ENCRYPTION.none);
+		expect(JSON.parse(new TextDecoder().decode(decodePlainResponse(frame)))).toEqual({ result: SAMPLE_STATUS, id: 1 });
+		// Image frames as the app batches them, three to a message.
+		const frames = buildPlainFileFrames(1, new Uint8Array(3000), 2);
+		client.ws.send(new Uint8Array(frames.flatMap((bytes) => [...bytes])));
+		await vi.waitFor(() => expect(platform.printer?.fileFrames).toHaveLength(frames.length));
+		client.ws.close();
+	});
+
+	it('refuses plaintext frames that fail the floor, and ends the session', async () => {
+		const { port, platform } = await start(fakePlatform({ activated: true }));
+		const client = openClient(port);
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await client.next('opened');
+		client.ws.send(buildPlainJsonFrame('{"method":"factory_reset","params":{},"id":1}', 1));
+		expect((await client.next('error')).message).toMatch(/Refused by the bridge.*denylist/);
+		expect(await client.closed).toBe(1008);
+		expect(platform.printer?.frames).toEqual([]);
+	});
+
+	it('refuses the DH handshake channel and the AES types', async () => {
+		for (const fields of [{ channel: 255 }, { encryption: 5 }]) {
+			const { port, platform } = await start(fakePlatform({ activated: true }));
+			const client = openClient(port);
+			client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+			await client.next('opened');
+			client.ws.send(encodeFrame({ ...parseFrames(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1))[0], ...fields }));
+			expect((await client.next('error')).message).toMatch(/Refused by the bridge/);
+			expect(platform.printer?.frames).toEqual([]);
+			await bridge?.close();
+			bridge = null;
+		}
+	});
+
 	it('refuses frames that fail the floor, and ends the session', async () => {
 		const { port, platform } = await start();
 		const client = openClient(port);
@@ -206,17 +254,24 @@ describe('a session', () => {
 	it('does not open a printer for a page that left while the paired list was read', async () => {
 		const platform = fakePlatform();
 		const list = platform.listPaired;
+		// The listing finishes only once the page is gone, however slow the machine.
+		let listed!: () => void;
+		const gate = new Promise<void>((resolve) => (listed = resolve));
+		let listing = false;
 		platform.listPaired = async () => {
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			listing = true;
+			await gate;
 			return list();
 		};
 		const { port } = await start(platform);
 		const client = openClient(port);
 		await client.next('hello');
 		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await vi.waitFor(() => expect(listing).toBe(true));
 		client.ws.close();
-		await new Promise((resolve) => setTimeout(resolve, 100));
+		await client.closed; // the bridge answered the close: it knows the page left
+		listed();
+		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(platform.opens).toEqual([]);
 	});
 
@@ -224,9 +279,12 @@ describe('a session', () => {
 		const platform = fakePlatform();
 		const open = platform.open;
 		let opening = false;
+		// The first open finishes only when the test says so, however slow the machine.
+		let opened!: () => void;
+		const gate = new Promise<void>((resolve) => (opened = resolve));
 		platform.open = async (...args) => {
 			opening = true;
-			await new Promise((resolve) => setTimeout(resolve, 60));
+			await gate;
 			return open(...args);
 		};
 		const { port } = await start(platform);
@@ -240,7 +298,9 @@ describe('a session', () => {
 		const second = openClient(port);
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect((await second.next('error')).message).toMatch(/already in use/);
-		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true));
+		opened();
+		// Free only once the late link has been closed and its helper has let go.
+		await vi.waitFor(() => expect(platform.events).toEqual(['open', 'close', 'closed']));
 
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect(await second.next('opened')).toMatchObject({ address: TEST_BLUETOOTH_MAC });
@@ -248,7 +308,7 @@ describe('a session', () => {
 	});
 
 	it('frees the printer when a page goes away with only a TCP FIN, no close frame', async () => {
-		const { port } = await start();
+		const { port, platform } = await start();
 		const socket = connect(port, '127.0.0.1');
 		let text = '';
 		socket.on('data', (chunk) => (text += chunk.toString('latin1')));
@@ -257,14 +317,15 @@ describe('a session', () => {
 		const mask = Buffer.from([9, 8, 7, 6]);
 		const masked = Buffer.from(payload.map((byte, i) => byte ^ mask[i & 3]));
 		socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
-		await vi.waitFor(() => expect(text).toContain('"type":"opened"'));
+		await vi.waitFor(() => expect(text).toContain('"type":"opened"'), { timeout: 5000 });
 		socket.end();
 
+		// The bridge frees the printer once the link's helper has let go. (Retrying opens on a
+		// timer instead could send a second open into one session, which ends it.)
+		await vi.waitFor(() => expect(platform.events).toContain('closed'), { timeout: 5000 });
 		const next = openClient(port);
-		await vi.waitFor(async () => {
-			next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
-			await next.next('opened', 200);
-		});
+		next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await next.next('opened', 5000)).toMatchObject({ address: TEST_BLUETOOTH_MAC });
 		next.ws.close();
 		socket.destroy();
 	});
@@ -282,6 +343,26 @@ describe('a session', () => {
 		await usb.next('opened');
 		usb.ws.send(encodeJsonCommand('mixed_status', {}, 1));
 		expect((await usb.next('error')).message).toMatch(/Refused by the bridge/);
+	});
+
+	it('keeps the printer until the old link has let go, answering busy meanwhile', async () => {
+		const platform = fakePlatform();
+		platform.closeDelayMs = 200;
+		const { port } = await start(platform);
+		const first = openClient(port);
+		first.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await first.next('opened');
+		first.ws.close();
+		await first.closed;
+
+		const second = openClient(port);
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await second.next('error')).toMatchObject({ code: 'busy', message: expect.stringMatching(/already in use/) });
+		await vi.waitFor(() => expect(platform.events).toContain('closed'), { timeout: 2000 });
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await second.next('opened');
+		expect(platform.events).toEqual(['open', 'close', 'closed', 'open']);
+		second.ws.close();
 	});
 
 	it('lets one page hold the printer at a time', async () => {
