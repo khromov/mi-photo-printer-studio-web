@@ -307,7 +307,7 @@ describe('a session', () => {
 	});
 
 	it('frees the printer when a page goes away with only a TCP FIN, no close frame', async () => {
-		const { port } = await start();
+		const { port, platform } = await start();
 		const socket = connect(port, '127.0.0.1');
 		let text = '';
 		socket.on('data', (chunk) => (text += chunk.toString('latin1')));
@@ -316,14 +316,15 @@ describe('a session', () => {
 		const mask = Buffer.from([9, 8, 7, 6]);
 		const masked = Buffer.from(payload.map((byte, i) => byte ^ mask[i & 3]));
 		socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
-		await vi.waitFor(() => expect(text).toContain('"type":"opened"'));
+		await vi.waitFor(() => expect(text).toContain('"type":"opened"'), { timeout: 5000 });
 		socket.end();
 
+		// The bridge closes the link and frees the printer in the same step. (Retrying opens on a
+		// timer instead could send a second open into one session, which ends it.)
+		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true), { timeout: 5000 });
 		const next = openClient(port);
-		await vi.waitFor(async () => {
-			next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
-			await next.next('opened', 200);
-		});
+		next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await next.next('opened', 5000)).toMatchObject({ address: TEST_BLUETOOTH_MAC });
 		next.ws.close();
 		socket.destroy();
 	});
