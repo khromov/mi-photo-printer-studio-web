@@ -7,7 +7,7 @@
  * browser can open the port, directly through Web Serial (the address is typed in). The same
  * client and allowlist serve all of them.
  */
-import { bluetoothWireFormat } from '../printer/bluetooth';
+import { legacyWireFormat } from '../printer/bluetooth';
 import type { PairedPrinter } from '../printer/bridge-protocol';
 import { TIMING } from '../printer/config';
 import { PrinterError, isPrinterError } from '../printer/errors';
@@ -306,7 +306,7 @@ export class Printer {
 			this.link = 'bluetooth';
 			try {
 				const transport = await WebSerialTransport.open(port, mac);
-				await this.#attach(transport, bluetoothWireFormat(mac));
+				await this.#attach(transport, legacyWireFormat(mac));
 				this.bluetoothRoute = 'direct';
 				this.#record({ at: Date.now(), dir: 'note', text: 'connected over Bluetooth directly (Web Serial)' });
 				this.bluetoothMac = mac;
@@ -405,7 +405,7 @@ export class Printer {
 
 	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
 		const transport = await session.open(printer.address);
-		await this.#attach(transport, bluetoothWireFormat(printer.address));
+		await this.#attach(transport, legacyWireFormat(printer.address));
 		this.bluetoothRoute = 'bridge';
 		this.#record({
 			at: Date.now(),

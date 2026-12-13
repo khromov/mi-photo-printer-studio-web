@@ -5,20 +5,22 @@
  *
  *   BridgeSession.connect()  → hello      is the bridge running?
  *   session.list()           → printers   paired photo printers, with their addresses
- *   session.open(address)    → opened     a Transport: legacy frames out, printer bytes in
+ *   session.open(address)    → opened     a Transport: Hannto frames out, printer bytes in
  *
  * The address comes from the pairing, so the user never types it. Every frame is checked by
- * `assertSafeLegacyFrames` here, and again by the bridge.
+ * `assertSafeBluetoothFrames` here, and again by the bridge. Bridges before 0.2.0 refuse
+ * plaintext frames (`session.plaintext` says whether this one takes them).
  */
 import {
 	BRIDGE,
+	bridgeTakesPlaintext,
 	parseBridgeEvent,
 	type BridgeEvent,
 	type BridgeRequest,
 	type PairedPrinter
 } from './bridge-protocol';
 import { PrinterError } from './errors';
-import { assertSafeLegacyFrames } from './guard';
+import { assertSafeBluetoothFrames } from './guard';
 import { deriveLegacyKey } from './hannto';
 import type { Transport } from './transport';
 
@@ -103,6 +105,14 @@ export class BridgeSession {
 
 	get version(): string {
 		return this.#version;
+	}
+
+	/**
+	 * This bridge passes plaintext (type 0) frames. An older one ends the session on the first
+	 * such frame, so the app must not send one: it uses the legacy path there.
+	 */
+	get plaintext(): boolean {
+		return bridgeTakesPlaintext(this.#version);
 	}
 
 	/** Photo printers paired with this computer. */
@@ -212,7 +222,7 @@ export class BridgeTransport implements Transport {
 	}
 
 	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
-		assertSafeLegacyFrames(data, this.#key);
+		assertSafeBluetoothFrames(data, this.#key);
 		if (this.#closing || this.#ended || this.#ws.readyState !== WebSocket.OPEN) {
 			throw new PrinterError('closed', 'The printer is no longer connected.');
 		}

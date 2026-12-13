@@ -4,7 +4,7 @@
  * Web Bluetooth cannot carry this protocol: it only speaks BLE, and the printer's BLE
  * channels need Xiaomi authentication. Web Serial is the browser's one route to an RFCOMM
  * port. It is a plain byte pipe; the frames come from bluetooth.ts, and every write is checked
- * by `assertSafeLegacyFrames` first, whatever produced it.
+ * by `assertSafeBluetoothFrames` first, whatever produced it.
  *
  * Chromium opens these ports by service type only. On macOS that lookup lands on the 1S's Apple
  * accessory channel (22), never its print channel (1), so `open()` fails with "NetworkError:
@@ -16,7 +16,7 @@
  */
 import { BLUETOOTH } from './config';
 import { PrinterError } from './errors';
-import { assertSafeLegacyFrames } from './guard';
+import { assertSafeBluetoothFrames } from './guard';
 import { deriveLegacyKey } from './hannto';
 import type { Transport } from './transport';
 
@@ -105,7 +105,8 @@ function describeDomError(error: unknown): string {
 export class WebSerialTransport implements Transport {
 	readonly port: SerialPortLike;
 
-	readonly #key: Uint8Array;
+	/** The legacy key, to check legacy frames with; null if the address is not known. */
+	readonly #key: Uint8Array | null;
 	#writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
 	#reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 	#readLoop: Promise<void> | null = null;
@@ -115,18 +116,19 @@ export class WebSerialTransport implements Transport {
 	#ended = false;
 	readonly #onDisconnect = () => this.#end(new Error('The Bluetooth serial port went away.'));
 
-	private constructor(port: SerialPortLike, key: Uint8Array) {
+	private constructor(port: SerialPortLike, key: Uint8Array | null) {
 		this.port = port;
 		this.#key = key;
 	}
 
 	/**
-	 * Open the port the user picked, for the printer with Bluetooth address `mac` (used only to
-	 * check outgoing frames). Nothing is written here. If the browser cannot open the port, the
-	 * error says so and that nothing was sent.
+	 * Open the port the user picked, for the printer with Bluetooth address `mac`, used only to
+	 * check outgoing legacy frames. Without one (null) only plaintext frames can be sent; a
+	 * malformed one throws a RangeError before the port is touched. Nothing is written here. If
+	 * the browser cannot open the port, the error says so and that nothing was sent.
 	 */
-	static async open(port: SerialPortLike, mac: string): Promise<WebSerialTransport> {
-		const key = deriveLegacyKey(mac);
+	static async open(port: SerialPortLike, mac: string | null): Promise<WebSerialTransport> {
+		const key = mac === null ? null : deriveLegacyKey(mac);
 		try {
 			await port.open({ baudRate: BLUETOOTH.baudRate, bufferSize: BLUETOOTH.readBufferSize });
 		} catch (error) {
@@ -152,9 +154,9 @@ export class WebSerialTransport implements Transport {
 	}
 
 	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
-		// The Bluetooth floor: only well-formed legacy frames, and the commands inside pass the
-		// same allowlist-independent checks as over USB.
-		assertSafeLegacyFrames(data, this.#key);
+		// The Bluetooth floor: only well-formed plaintext or legacy frames, and the commands
+		// inside pass the same allowlist-independent checks as over USB.
+		assertSafeBluetoothFrames(data, this.#key);
 		if (this.#closing || this.#ended || !this.port.writable) {
 			throw new PrinterError('closed', 'The printer is no longer connected.');
 		}

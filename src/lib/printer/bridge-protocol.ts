@@ -8,7 +8,8 @@
  *
  *   app → bridge   text  {"type":"list"}                          paired photo printers?
  *                  text  {"type":"open","address":…,"channel":1}  open the RFCOMM link
- *                  binary legacy Hannto frames (after "opened"), checked by the bridge too
+ *                  binary Hannto frames (after "opened"), checked by the bridge too: legacy
+ *                         (type 2) from every version, plaintext (type 0) from 0.2.0 on
  *   bridge → app   text  hello · printers · opened · error · closed (below)
  *                  binary whatever the printer sends
  *
@@ -25,8 +26,30 @@ export const BRIDGE = {
 	/** RFCOMM channel of the print protocol on the 1S (verified; channel 2 answers too). */
 	defaultChannel: 1,
 	/** Largest message either side accepts. Frames are at most 1045 bytes; writes batch a few. */
-	maxMessageBytes: 64 * 1024
+	maxMessageBytes: 64 * 1024,
+	/**
+	 * The first version whose floor passes plaintext (type 0) frames. Older ones (0.1.x, still
+	 * in npx caches) end the session on one, so the app keeps to the legacy path with them.
+	 */
+	plaintextSince: '0.2.0'
 } as const;
+
+/** "1.2.3" (anything after the patch number ignored) → [1, 2, 3]; null if it is not one. */
+function versionParts(version: string): [number, number, number] | null {
+	const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+/** Does a bridge reporting `version` in its hello pass plaintext frames? Unknown versions: no. */
+export function bridgeTakesPlaintext(version: string): boolean {
+	const have = versionParts(version);
+	const need = versionParts(BRIDGE.plaintextSince);
+	if (!have || !need) return false;
+	for (let i = 0; i < 3; i++) {
+		if (have[i] !== need[i]) return have[i] > need[i];
+	}
+	return true;
+}
 
 export interface PairedPrinter {
 	/** As the OS shows it, e.g. "Xiaomi...Photo Printer 1S-B146". */

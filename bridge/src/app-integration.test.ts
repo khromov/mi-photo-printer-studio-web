@@ -6,7 +6,7 @@
  * Node's WebSocket stands in for the browser's (with the Origin a dev page would send).
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { bluetoothWireFormat } from '../../src/lib/printer/bluetooth';
+import { legacyWireFormat } from '../../src/lib/printer/bluetooth';
 import { BLUETOOTH } from '../../src/lib/printer/config';
 import { isPrinterError } from '../../src/lib/printer/errors';
 import { BRIDGE_NOT_RUNNING, BridgeSession, type BridgeSessionOptions } from '../../src/lib/printer/local-bridge';
@@ -49,7 +49,7 @@ describe('Bluetooth through the local bridge', () => {
 
 		const transport = await session.open(printers[0].address);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(printers[0].address),
+			wire: legacyWireFormat(printers[0].address),
 			timing: { rpcMs: 1000 }
 		});
 		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
@@ -61,7 +61,7 @@ describe('Bluetooth through the local bridge', () => {
 		const session = await BridgeSession.connect(options);
 		const transport = await session.open(TEST_BLUETOOTH_MAC);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { rpcMs: 1000, pollIntervalMs: 5, ackSettleMs: 20 }
 		});
 		const image = jpeg(4000);
@@ -98,7 +98,7 @@ describe('Bluetooth through the local bridge', () => {
 		const options = await start();
 		const session = await BridgeSession.connect(options);
 		const transport = await session.open(TEST_BLUETOOTH_MAC);
-		const client = new PrinterClient(transport, { wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC) });
+		const client = new PrinterClient(transport, { wire: legacyWireFormat(TEST_BLUETOOTH_MAC) });
 		const lost = new Promise<Error | undefined>((resolve) => (client.onClose = resolve));
 		await client.getStatus();
 		options.platform.printer!.unplug();

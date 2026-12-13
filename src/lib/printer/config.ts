@@ -189,11 +189,12 @@ export const USB = {
 } as const;
 
 /**
- * The printer over Classic Bluetooth on the legacy "encryption type 2" path (see hannto.ts),
- * through Web Serial or the local bridge. Verified on a real 1S (firmware 2.1.2_0015, macOS,
- * through the bridge): status, device info, and printing a photo with the values below. They
- * come from Hannto's SDK and the official 1S plugin. Web Serial cannot reach the print channel
- * on macOS (see DEVELOPMENT.md, Bluetooth).
+ * The printer over Classic Bluetooth (see hannto.ts), through Web Serial or the local bridge, on
+ * either path: plaintext (encryption type 0, for a printer added to the Mi Home app) or legacy
+ * (type 2, RC4 keyed from the address). Both verified on a real 1S (firmware 2.1.2_0015, macOS):
+ * status, device info, and printing a photo with the values below, which come from Hannto's SDK
+ * and the official 1S plugin. Web Serial cannot reach the print channel on macOS (see
+ * DEVELOPMENT.md, Bluetooth).
  */
 export const BLUETOOTH = {
 	/** Serial Port Profile. The port chooser only lists Bluetooth ports with this service. */
@@ -202,9 +203,14 @@ export const BLUETOOTH = {
 	baudRate: 115200,
 	/** Web Serial receive buffer, bytes. */
 	readBufferSize: 16384,
-	/** Image bytes per file frame. Hannto's SDK sends 892 on this path (a 918-byte frame). */
-	fileChunkSize: 892,
-	/** File frames per write. The official 1S plugin sends 3 at a time. */
+	/**
+	 * Image bytes per plaintext file frame. The official plugin sends 988 (a 992-byte body with
+	 * the job id, a 1014-byte frame); a 1040 × 1560 photo went over in 3.8 s and printed fine.
+	 */
+	plainFileChunkSize: 988,
+	/** Image bytes per legacy file frame. Hannto's SDK sends 892 on that path (a 918-byte frame). */
+	legacyFileChunkSize: 892,
+	/** File frames per write, on both paths. The official 1S plugin sends 3 at a time. */
 	framesPerWrite: 3,
 	/**
 	 * `print_job` `channel` over Classic Bluetooth. The official 1S plugin sends 528 on Android

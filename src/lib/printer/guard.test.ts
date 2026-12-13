@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bluetoothWireFormat } from './bluetooth';
+import { autoBluetoothWire, legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH, JOB } from './config';
 import {
 	DENIED_METHODS,
@@ -7,7 +7,7 @@ import {
 	FIRMWARE_JOB_TYPE,
 	assertNotDenylisted,
 	assertSafeFrame,
-	assertSafeLegacyFrames
+	assertSafeBluetoothFrames
 } from './guard';
 import {
 	CHANNEL,
@@ -16,9 +16,12 @@ import {
 	INTERACTIVE,
 	buildLegacyFileFrames,
 	buildLegacyJsonFrame,
+	buildPlainFileFrames,
+	buildPlainJsonFrame,
 	deriveLegacyKey,
 	encodeFrame,
 	legacyRc4,
+	parseFrames,
 	type FrameFields
 } from './hannto';
 import { encodeDataPacket, encodeJsonCommand } from './protocol';
@@ -208,51 +211,53 @@ describe('Bluetooth floor (legacy frames)', () => {
 	};
 
 	it('lets the allowlisted commands and image frames through, alone or batched', () => {
-		const wire = bluetoothWireFormat(TEST_BLUETOOTH_MAC);
+		const wire = legacyWireFormat(TEST_BLUETOOTH_MAC);
 		for (const [method, params] of [
 			['mixed_status', {}],
 			['get_prop', ['device_info']],
 			['print_job', { ...JOB, channel: BLUETOOTH.printJobChannel, file_size: 1000 }],
 			['job_info', [7]]
 		] as const) {
-			expect(() => assertSafeLegacyFrames(wire.command(method, params, 9), key)).not.toThrow();
+			expect(() => assertSafeBluetoothFrames(wire.command(method, params, 9), key)).not.toThrow();
 		}
 		for (const write of wire.imageWrites(7, new Uint8Array(5000))) {
-			expect(() => assertSafeLegacyFrames(write.bytes, key)).not.toThrow();
+			expect(() => assertSafeBluetoothFrames(write.bytes, key)).not.toThrow();
 		}
 	});
 
 	it('applies the denylist and the job_type rule to the decrypted command', () => {
 		for (const method of DENIED_METHODS) {
-			expect(() => assertSafeLegacyFrames(json(method, {}), key)).toThrowError(forbidden);
+			expect(() => assertSafeBluetoothFrames(json(method, {}), key)).toThrowError(forbidden);
 		}
 		expect(() =>
-			assertSafeLegacyFrames(json('print_job', { ...JOB, job_type: FIRMWARE_JOB_TYPE, file_size: 1 }), key)
+			assertSafeBluetoothFrames(json('print_job', { ...JOB, job_type: FIRMWARE_JOB_TYPE, file_size: 1 }), key)
 		).toThrowError(forbidden);
-		expect(() => assertSafeLegacyFrames(json('set_prop', ['ota', 1]), key)).toThrowError(forbidden);
+		expect(() => assertSafeBluetoothFrames(json('set_prop', ['ota', 1]), key)).toThrowError(forbidden);
 	});
 
 	it('refuses commands that are not one-line JSON objects with a method and an id', () => {
 		for (const plain of ['help', 'bt reset', '[1,2]', '{"params":{},"id":1}', '{"method":"mixed_status"}', '{"method":"a",\n"id":1}']) {
-			expect(() => assertSafeLegacyFrames(frame({ plain }), key), plain).toThrowError(forbidden);
+			expect(() => assertSafeBluetoothFrames(frame({ plain }), key), plain).toThrowError(forbidden);
 		}
 	});
 
 	it('refuses a command with a duplicate key, which the printer may read differently', () => {
 		const plain =
 			'{"method":"print_job","params":{"job_type":100,"job_type":0,"media_size":1,"media_type":1,"copies":1,"channel":1,"file_size":9},"id":1}';
-		expect(() => assertSafeLegacyFrames(frame({ plain }), key)).toThrowError(forbidden);
+		expect(() => assertSafeBluetoothFrames(frame({ plain }), key)).toThrowError(forbidden);
 	});
 
 	it('refuses a command encrypted for another printer (it would not decrypt)', () => {
 		const other = deriveLegacyKey('02:11:22:33:44:55');
 		const foreign = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', other);
-		expect(() => assertSafeLegacyFrames(foreign, key)).toThrowError(forbidden);
+		expect(() => assertSafeBluetoothFrames(foreign, key)).toThrowError(forbidden);
 	});
 
-	it('only sends legacy type 2, requests, on channels 1 and 2', () => {
+	it('only sends type 2 (or real plaintext, below), requests, on channels 1 and 2', () => {
 		for (const fields of [
+			// An encrypted body labelled plaintext is not JSON (and its arc_msg_sn is not its msg_sn).
 			{ encryption: ENCRYPTION.none },
+			{ encryption: ENCRYPTION.none, arcMsgSn: 1 },
 			{ encryption: 5 }, // AES-ECB: the registration-gated path
 			{ channel: 255 }, // DH handshake
 			{ channel: 3 },
@@ -265,8 +270,14 @@ describe('Bluetooth floor (legacy frames)', () => {
 			{ packageTotal: 2 },
 			{ arcMsgSn: 5 }
 		] as const) {
-			expect(() => assertSafeLegacyFrames(frame(fields), key), JSON.stringify(fields)).toThrowError(forbidden);
+			expect(() => assertSafeBluetoothFrames(frame(fields), key), JSON.stringify(fields)).toThrowError(forbidden);
 		}
+	});
+
+	it('refuses every legacy frame when the address is not known (no key to read it with)', () => {
+		expect(() => assertSafeBluetoothFrames(json('mixed_status', {}), null)).toThrowError(forbidden);
+		const [image] = buildLegacyFileFrames(1, new Uint8Array(100), key);
+		expect(() => assertSafeBluetoothFrames(image, null)).toThrowError(forbidden);
 	});
 
 	it('checks image frames: split flag, package numbers, body size', () => {
@@ -280,18 +291,23 @@ describe('Bluetooth floor (legacy frames)', () => {
 				body: legacyRc4(key, new Uint8Array(100)),
 				...fields
 			});
-		expect(() => assertSafeLegacyFrames(file({}), key)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(file({}), key)).not.toThrow();
 		for (const fields of [
 			{ split: false },
 			{ packageNumber: 0 },
 			{ packageNumber: 4 },
 			{ body: new Uint8Array(4) },
-			{ body: new Uint8Array(BLUETOOTH.fileChunkSize + 5) }
+			{ body: new Uint8Array(BLUETOOTH.legacyFileChunkSize + 5) },
+			// The plaintext path's larger frames are not for this one.
+			{ body: new Uint8Array(BLUETOOTH.plainFileChunkSize + 4) },
+			// arc_msg_sn is 0 on every legacy frame, as Hannto's SDK sends it.
+			{ arcMsgSn: 1, msgSn: 1 },
+			{ encoding: ENCODING.json }
 		]) {
-			expect(() => assertSafeLegacyFrames(file(fields), key)).toThrowError(forbidden);
+			expect(() => assertSafeBluetoothFrames(file(fields), key)).toThrowError(forbidden);
 		}
 		expect(buildLegacyFileFrames(1, new Uint8Array(2000), key).every((bytes) => {
-			assertSafeLegacyFrames(bytes, key);
+			assertSafeBluetoothFrames(bytes, key);
 			return true;
 		})).toBe(true);
 	});
@@ -312,7 +328,171 @@ describe('Bluetooth floor (legacy frames)', () => {
 			encodeJsonCommand('mixed_status', {}, 1),
 			text('help\n')
 		]) {
-			expect(() => assertSafeLegacyFrames(bytes, key)).toThrowError(forbidden);
+			expect(() => assertSafeBluetoothFrames(bytes, key)).toThrowError(forbidden);
+		}
+	});
+});
+
+describe('Bluetooth floor (plaintext frames)', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const json = (method: string, params: unknown, id = 1) =>
+		buildPlainJsonFrame(JSON.stringify({ method, params, id }), id);
+	const frame = (fields: Partial<FrameFields> & { plain?: string }) => {
+		const { plain = '{"method":"mixed_status","params":{},"id":1}', ...rest } = fields;
+		return encodeFrame({
+			channel: CHANNEL.json,
+			interactive: INTERACTIVE.request,
+			encoding: ENCODING.json,
+			arcMsgSn: 1,
+			msgSn: 1,
+			packageTotal: 1,
+			packageNumber: 1,
+			encryption: ENCRYPTION.none,
+			split: false,
+			body: text(plain),
+			...rest
+		});
+	};
+
+	it('lets the allowlisted commands and image frames through, with or without the address', () => {
+		const wire = plainWireFormat();
+		for (const [method, params] of [
+			['mixed_status', {}],
+			['get_prop', ['device_info']],
+			['print_job', { ...JOB, channel: BLUETOOTH.printJobChannel, file_size: 1000 }],
+			['job_info', [7]]
+		] as const) {
+			const bytes = wire.command(method, params, wire.nextId!());
+			expect(() => assertSafeBluetoothFrames(bytes, null)).not.toThrow();
+			expect(() => assertSafeBluetoothFrames(bytes, key)).not.toThrow();
+		}
+		for (const write of wire.imageWrites(7, new Uint8Array(5000))) {
+			expect(() => assertSafeBluetoothFrames(write.bytes, null)).not.toThrow();
+		}
+		// One image frame alone: no split flag.
+		expect(() => assertSafeBluetoothFrames(wire.imageWrites(7, new Uint8Array(10))[0].bytes, null)).not.toThrow();
+	});
+
+	it('takes a connection that probes in plaintext and carries on in legacy', () => {
+		const wire = autoBluetoothWire();
+		const probe = wire.command('get_prop', ['device_info'], wire.nextId!());
+		wire.useLegacy(TEST_BLUETOOTH_MAC);
+		const status = wire.command('mixed_status', {}, 1234);
+		expect(() => assertSafeBluetoothFrames(probe, key)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(status, key)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(new Uint8Array([...probe, ...status]), key)).not.toThrow();
+		// Without the address, the legacy half cannot be read: refused.
+		expect(() => assertSafeBluetoothFrames(new Uint8Array([...probe, ...status]), null)).toThrowError(forbidden);
+	});
+
+	it('applies the denylist and the job_type rule to the command, exactly as for legacy', () => {
+		for (const method of DENIED_METHODS) {
+			expect(() => assertSafeBluetoothFrames(json(method, {}), null), method).toThrowError(forbidden);
+		}
+		expect(() =>
+			assertSafeBluetoothFrames(json('print_job', { ...JOB, job_type: FIRMWARE_JOB_TYPE, file_size: 1 }), null)
+		).toThrowError(forbidden);
+		expect(() => assertSafeBluetoothFrames(json('set_prop', ['ota', 1]), null)).toThrowError(forbidden);
+		expect(() => assertSafeBluetoothFrames(json('print_job', { ...JOB, JOB_TYPE: 100, file_size: 1 }), null)).toThrowError(
+			forbidden
+		);
+	});
+
+	it('refuses bodies that are not exactly one canonical JSON object with a method and an id', () => {
+		for (const plain of [
+			'help',
+			'bt reset',
+			'[1,2]',
+			'{"params":{},"id":1}',
+			'{"method":"mixed_status"}',
+			'{"method":"a",\n"id":1}',
+			'{"method":"mixed_status","params":{},"id":1}\n',
+			// A NUL terminator: the printer might read the text up to it, the floor cannot.
+			'{"method":"mixed_status","params":{},"id":1}\u0000',
+			'{"method":"reboot","method":"mixed_status","params":{},"id":1}',
+			'{"method": "mixed_status","params":{},"id":1}',
+			'cmd json\n{"method":"mixed_status","params":{},"id":1}'
+		]) {
+			expect(() => assertSafeBluetoothFrames(frame({ plain }), null), JSON.stringify(plain)).toThrowError(forbidden);
+		}
+	});
+
+	it('requires arc_msg_sn to equal msg_sn on every plaintext frame', () => {
+		expect(() => assertSafeBluetoothFrames(frame({ arcMsgSn: 9, msgSn: 9 }), null)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(frame({ arcMsgSn: 0xffffffff, msgSn: 0xffffffff }), null)).not.toThrow();
+		for (const fields of [{ arcMsgSn: 0, msgSn: 1 }, { arcMsgSn: 2, msgSn: 1 }, { arcMsgSn: 1, msgSn: 0 }]) {
+			expect(() => assertSafeBluetoothFrames(frame(fields), null), JSON.stringify(fields)).toThrowError(forbidden);
+		}
+		const [image] = buildPlainFileFrames(1, new Uint8Array(100), 5);
+		const shifted = encodeFrame({ ...parseFrames(image)[0], arcMsgSn: 4 });
+		expect(() => assertSafeBluetoothFrames(image, null)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(shifted, null)).toThrowError(forbidden);
+	});
+
+	it('only sends types 0 and 2, requests, on channels 1 and 2', () => {
+		for (const fields of [
+			{ encryption: 1 },
+			{ encryption: 3 },
+			{ encryption: 4 },
+			{ encryption: 5 }, // AES-ECB: the DH-negotiated path
+			{ encryption: 6 },
+			{ encryption: 7 },
+			{ channel: 255 }, // DH handshake
+			{ channel: 3 },
+			{ channel: 4 },
+			{ channel: 0 },
+			{ interactive: INTERACTIVE.response },
+			{ interactive: 16 },
+			{ encoding: ENCODING.file },
+			{ split: true },
+			{ packageTotal: 2 },
+			{ packageNumber: 2 }
+		] as const) {
+			expect(() => assertSafeBluetoothFrames(frame(fields), key), JSON.stringify(fields)).toThrowError(forbidden);
+		}
+	});
+
+	it('checks image frames: split flag only with several packages, package numbers, body size', () => {
+		const file = (fields: Partial<FrameFields>) =>
+			frame({
+				channel: CHANNEL.file,
+				encoding: ENCODING.file,
+				split: true,
+				packageTotal: 3,
+				packageNumber: 1,
+				body: new Uint8Array(100),
+				...fields
+			});
+		expect(() => assertSafeBluetoothFrames(file({}), null)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(file({ body: new Uint8Array(BLUETOOTH.plainFileChunkSize + 4) }), null)).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(file({ split: false, packageTotal: 1 }), null)).not.toThrow();
+		for (const fields of [
+			{ split: false },
+			{ split: true, packageTotal: 1 },
+			{ packageNumber: 0 },
+			{ packageNumber: 4 },
+			{ body: new Uint8Array(4) },
+			{ body: new Uint8Array(BLUETOOTH.plainFileChunkSize + 5) },
+			{ encoding: ENCODING.json }
+		]) {
+			expect(() => assertSafeBluetoothFrames(file(fields), null), JSON.stringify({ ...fields, body: undefined })).toThrowError(
+				forbidden
+			);
+		}
+		const frames = buildPlainFileFrames(1, new Uint8Array(5000), 3);
+		expect(() => frames.forEach((bytes) => assertSafeBluetoothFrames(bytes, null))).not.toThrow();
+	});
+
+	it('refuses malformed bytes, leftovers and reserved bits', () => {
+		const good = json('mixed_status', {});
+		const reserved = good.slice();
+		reserved[2] = 1;
+		reserved[reserved.length - 2] = (reserved[reserved.length - 2] + 1) & 0xff;
+		const highBits = good.slice();
+		highBits[19] |= 0x40;
+		highBits[highBits.length - 2] = (highBits[highBits.length - 2] + 0x40) & 0xff;
+		for (const bytes of [new Uint8Array(0), reserved, highBits, good.subarray(0, 30), new Uint8Array([...good, 0x00])]) {
+			expect(() => assertSafeBluetoothFrames(bytes, null)).toThrowError(forbidden);
 		}
 	});
 });

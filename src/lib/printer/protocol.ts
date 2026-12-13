@@ -11,8 +11,8 @@
  * 'verified', and data packets for the job it just created. guard.ts is the floor under that.
  *
  * The same client drives Bluetooth: a `WireFormat` decides how commands, replies and image data
- * look on the wire (USB text above, or legacy Hannto frames, see bluetooth.ts), and everything
- * else (queue, allowlist, timeouts, idle check, job polling) stays exactly as it is.
+ * look on the wire (USB text above, or Hannto frames, plaintext or legacy, see bluetooth.ts),
+ * and everything else (queue, allowlist, timeouts, idle check, job polling) stays exactly as it is.
  */
 import { JOB, TIMING, TRANSFER } from './config';
 import { describeErrorCode, errorCodeOf } from './error-codes';
@@ -114,6 +114,12 @@ export interface WireFormat {
 	 * Bluetooth flow control legitimately holds writes while the printer is busy.
 	 */
 	readonly writeTimeoutMs?: number;
+	/**
+	 * The id for the next request, if this wire numbers requests itself (Bluetooth plaintext:
+	 * the id is the frame's sequence number, as the official plugin sends it). Absent: the
+	 * client's own counter.
+	 */
+	readonly nextId?: () => number;
 	/** One JSON command, ready for `Transport.send`. */
 	command(method: string, params: unknown, id: number): Uint8Array<ArrayBuffer>;
 	/**
@@ -742,7 +748,7 @@ export class PrinterClient {
 	): Promise<Record<string, unknown> & { result: unknown }> {
 		assertAllowedCommand(method, params, this.#registry);
 		this.#assertOpen();
-		const id = this.#nextId++;
+		const id = this.#wire.nextId?.() ?? this.#nextId++;
 		this.#discardStale();
 		const frame = this.#wire.command(method, params, id);
 		this.#note('tx', `${this.#wire.commandLabel} ${JSON.stringify({ method, params, id })}`);

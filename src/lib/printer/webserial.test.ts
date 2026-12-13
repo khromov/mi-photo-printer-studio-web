@@ -5,12 +5,12 @@
  * writer / port reader → frame parser → client.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bluetoothWireFormat } from './bluetooth';
+import { autoBluetoothWire, legacyWireFormat } from './bluetooth';
 import { BLUETOOTH } from './config';
 import { isPrinterError } from './errors';
-import { deriveLegacyKey, buildLegacyJsonFrame } from './hannto';
+import { deriveLegacyKey, buildLegacyJsonFrame, buildPlainJsonFrame } from './hannto';
 import { PrinterClient, encodeJsonCommand } from './protocol';
-import { FakePrinter, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
+import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import {
 	WebSerialTransport,
 	isWebSerialSupported,
@@ -158,6 +158,24 @@ describe('WebSerialTransport', () => {
 		expect(written).toHaveLength(1);
 	});
 
+	it('opens without an address: plaintext frames pass the floor, legacy ones cannot be checked and do not', async () => {
+		const { port, serialPort, written } = mockPort();
+		const transport = await WebSerialTransport.open(serialPort, null);
+		expect(port.open).toHaveBeenCalledTimes(1);
+		transport.start(() => {}, () => {});
+		const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+		await expect(
+			transport.send(buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', key))
+		).rejects.toMatchObject({ code: 'forbidden' });
+		await expect(
+			transport.send(buildPlainJsonFrame('{"method":"factory_reset","params":{},"id":1}', 1))
+		).rejects.toMatchObject({ code: 'forbidden' });
+		expect(written).toEqual([]);
+		await transport.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1));
+		expect(written).toHaveLength(1);
+		await transport.close();
+	});
+
 	it('closes cleanly: stops reading, releases the streams, closes the port, reports no error', async () => {
 		const { port, serialPort } = mockPort();
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
@@ -202,7 +220,7 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		const { serialPort, written } = mockPort();
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { rpcMs: 500 },
 			firstId: 1
 		});
@@ -212,12 +230,37 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		await client.close();
 	});
 
+	it('reaches a printer added to Mi Home in plaintext, with no address at all', async () => {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true });
+		const { serialPort, written } = mockPort({ printer });
+		const transport = await WebSerialTransport.open(serialPort, null);
+		const wire = autoBluetoothWire();
+		const client = new PrinterClient(transport, { wire, timing: { rpcMs: 500 } });
+		await expect(client.getDeviceInfo()).resolves.toEqual({ ...SAMPLE_DEVICE_INFO, mac: TEST_BLUETOOTH_MAC });
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(wire.path).toBe('plain');
+		expect(written.map((bytes) => bytes.length)).toEqual([75, 66]);
+		await client.close();
+	});
+
+	it('switches a printer not added to Mi Home to legacy on the same open port', async () => {
+		const { serialPort, port } = mockPort();
+		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
+		const wire = autoBluetoothWire();
+		const client = new PrinterClient(transport, { wire, timing: { rpcMs: 500 } });
+		await expect(client.getDeviceInfo()).rejects.toMatchObject({ code: 'rpc', message: /-8201/ });
+		wire.useLegacy(TEST_BLUETOOTH_MAC);
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(port.open).toHaveBeenCalledTimes(1);
+		await client.close();
+	});
+
 	it('loses the connection cleanly when the link drops mid-request', async () => {
 		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, silentMethods: ['mixed_status'] });
 		const { serialPort, drop } = mockPort({ printer });
 		const transport = await WebSerialTransport.open(serialPort, TEST_BLUETOOTH_MAC);
 		const client = new PrinterClient(transport, {
-			wire: bluetoothWireFormat(TEST_BLUETOOTH_MAC),
+			wire: legacyWireFormat(TEST_BLUETOOTH_MAC),
 			timing: { rpcMs: 2000 }
 		});
 		const onClose = vi.fn();
