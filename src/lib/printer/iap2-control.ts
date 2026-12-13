@@ -125,11 +125,12 @@ export class Iap2Control {
 				`The printer's accessory link does not offer ${protocolName} (it offers: ${protocols.join(', ') || 'nothing'}). Nothing was printed.`
 			);
 		}
-		await this.#send(MESSAGE.identificationAccepted);
-		this.#link.floor.eaProtocolId = protocolId;
+		// Everything the app needs from the identification is read before accepting it.
 		const found = readBluetoothAddress(identification.params);
 		const address =
 			'address' in found ? [...found.address].map((byte) => byte.toString(16).padStart(2, '0')).join(':').toUpperCase() : null;
+		await this.#send(MESSAGE.identificationAccepted);
+		this.#link.floor.eaProtocolId = protocolId;
 		this.#log(
 			`authentication: certificate ${dataBytes(certificate)} bytes, challenge response ${dataBytes(response)} bytes ` +
 				`(neither checked); identification offers ${protocols.join(', ')}` +
