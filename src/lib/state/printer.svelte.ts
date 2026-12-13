@@ -4,7 +4,8 @@
  *
  * Two links: USB (WebUSB) and Bluetooth, reached either through the Pocket Print bridge on this
  * computer (the address comes from the pairing) or, where the browser can open the port,
- * directly through Web Serial. Over Bluetooth a printer added to the Mi Home app takes
+ * directly through Web Serial: the printer's serial port, or on a Mac (Chrome, Edge) its Apple
+ * accessory channel through iAP2. Over Bluetooth a printer added to the Mi Home app takes
  * plaintext and needs no address; one that was not needs the legacy, address-keyed path (see
  * `connectBluetooth`). The same client and allowlist serve all of them.
  */
@@ -18,6 +19,8 @@ import type { PairedPrinter } from '../printer/bridge-protocol';
 import { TIMING } from '../printer/config';
 import { PrinterError, isPrinterError } from '../printer/errors';
 import { normalizeMac } from '../printer/hannto';
+import { Iap2Error } from '../printer/iap2-link';
+import { Iap2Transport, iap2WireFormat, type Iap2Step, type Iap2Timing } from '../printer/iap2-transport';
 import { PrinterClient, isReadyToPrint, type Timing, type WireFormat } from '../printer/protocol';
 import type { SettingValue, SettingValues } from '../printer/settings';
 import type { Transport } from '../printer/transport';
@@ -101,6 +104,44 @@ class ReconnectForLegacy extends Error {}
 export const ADDRESS_NEEDED =
 	"This printer hasn't been added to the Mi Home app, so Bluetooth needs its address. Enter it below (it's in your Bluetooth settings) and connect again. Adding the printer in Mi Home skips this step.";
 
+/**
+ * On a Mac, Chrome opens the printer's Bluetooth port only once per run (a macOS quirk): after
+ * the port is closed, a direct connection needs the browser restarted.
+ */
+export function restartHint(browser: string): string {
+	return `Quitting ${browser} (⌘Q) and reopening it lets it connect directly again.`;
+}
+
+function oncePerRun(browser: string): string {
+	return (
+		`On a Mac, ${browser} can open the printer's Bluetooth connection only once per run, so ` +
+		`Connect over Bluetooth now uses the Pocket Print bridge. ${restartHint(browser)}`
+	);
+}
+
+const NOT_ADDED_FOR_DIRECT =
+	"This printer hasn't been added to the Mi Home app, which a direct Bluetooth connection on a Mac needs.";
+
+/** What the Mac's direct route is doing; it can take a while, so the panel says so. */
+const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
+	opening: 'Opening the Bluetooth connection. On a Mac this can take about 15 seconds.',
+	retrying: 'Still opening the Bluetooth connection…',
+	linking: 'Setting up the connection…',
+	checking: 'Checking the printer…'
+};
+
+const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
+
+/** How the Mac's direct route ended. */
+type AccessoryOutcome =
+	| { kind: 'connected' }
+	/** Something else connected meanwhile: nothing more to do. */
+	| { kind: 'stopped' }
+	/** The port chooser was closed without a port. */
+	| { kind: 'chooser-closed' }
+	/** Why it did not work, and what to say if the bridge then connects. */
+	| { kind: 'failed'; reason: string; notice: string | null };
+
 const IDLE: JobView = { phase: 'idle', startedAt: 0, phaseSince: 0 };
 const ACTIVE: readonly JobPhase[] = ['preparing', 'checking', 'sending', 'printing'];
 const LOG_LIMIT = 200;
@@ -170,10 +211,19 @@ export class Printer {
 	secureContext = $state(true);
 	/** At least one way to reach the printer. */
 	readonly supported = $derived(this.usbSupported || this.bridgeSupported || this.bluetoothSupported);
-	/** macOS: Web Serial cannot reach the print channel there, so Bluetooth goes via the bridge. */
+	/** macOS: Web Serial cannot reach the print channel there (see `accessoryBluetooth`). */
 	isMac = $state(false);
+	/** Chrome, Edge or another Chromium: on a Mac its Web Serial reaches the printer's iAP2 channel. */
+	isChromium = $state(false);
+	/** The browser, as the restart hint names it: "Chrome", "Edge" or "the browser". */
+	browserName = $state('Chrome');
 	/** Try the printer's serial port directly before the bridge. */
 	readonly directBluetooth = $derived(this.bluetoothSupported && !this.isMac);
+	/**
+	 * On a Mac in Chromium: try the printer's Apple accessory channel (iAP2) directly before the
+	 * bridge. Firefox's Web Serial on macOS reaches a port that passes no bytes, so not there.
+	 */
+	readonly accessoryBluetooth = $derived(this.bluetoothSupported && this.isMac && this.isChromium);
 	/** The bridge was needed and is not running: show how to start it. */
 	bridgeHelp = $state(false);
 	/** Several paired printers: the user picks one (the bridge session waits meanwhile). */
@@ -203,6 +253,10 @@ export class Printer {
 	settings = $state.raw<SettingValues>({});
 	/** A connection-level problem worth showing. */
 	message = $state<string | null>(null);
+	/** Something worth knowing about the connection that is not a problem. */
+	notice = $state<string | null>(null);
+	/** While connecting over Bluetooth: what is happening (the Mac's direct route takes a while). */
+	connectStep = $state<string | null>(null);
 	settingError = $state<{ id: string; message: string } | null>(null);
 	settingBusy = $state<string | null>(null);
 
@@ -219,14 +273,21 @@ export class Printer {
 	#bridge: BridgeSession | null = null;
 	/** Timeout overrides for every client (tests); the app uses TIMING as is. */
 	readonly #timing: Partial<Timing>;
+	/** Timing overrides for the iAP2 route (tests); the app uses IAP2.timing as is. */
+	readonly #iap2Timing: Partial<Iap2Timing>;
+	/** The port of the Mac's direct route while it is connected. */
+	#accessoryPort: SerialPortLike | null = null;
+	/** Ports this page has opened on the Mac's direct route: macOS lets Chrome open one only once per run. */
+	readonly #spentPorts = new WeakSet<SerialPortLike>();
 	/** The USB device in use, to match `disconnect` events. */
 	#device: USBDevice | null = null;
 	#pollTimer: ReturnType<typeof setInterval> | undefined;
 	#refreshing = false;
 	#messageFromPoll = false;
 
-	constructor(options: { timing?: Partial<Timing> } = {}) {
+	constructor(options: { timing?: Partial<Timing>; iap2Timing?: Partial<Iap2Timing> } = {}) {
 		this.#timing = options.timing ?? {};
+		this.#iap2Timing = options.iap2Timing ?? {};
 	}
 
 	/** Call once from the page. Returns a cleanup function. */
@@ -234,7 +295,9 @@ export class Printer {
 		this.secureContext = window.isSecureContext;
 		this.usbSupported = isWebUsbSupported();
 		this.bluetoothSupported = isWebSerialSupported();
-		const nav = navigator as Navigator & { userAgentData?: { platform?: string; mobile?: boolean } };
+		const nav = navigator as Navigator & {
+			userAgentData?: { platform?: string; mobile?: boolean; brands?: { brand: string }[] };
+		};
 		const platform = nav.userAgentData?.platform ?? navigator.platform ?? '';
 		// The bridge is a desktop program: phones and tablets never fall back to it. iPadOS
 		// Safari says "Macintosh" by default; a touch screen gives it away.
@@ -245,6 +308,16 @@ export class Printer {
 			/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
 			(/mac/i.test(platform) && navigator.maxTouchPoints > 1);
 		this.isMac = /mac/i.test(platform) && !mobile;
+		// Client hints exist in Chromium only; without them, the user agent string.
+		const brands = nav.userAgentData?.brands?.map(({ brand }) => brand);
+		const ua = navigator.userAgent;
+		this.isChromium = brands ? brands.includes('Chromium') : /\b(?:Chrome|Chromium)\//.test(ua) && !/Firefox\//.test(ua);
+		this.browserName =
+			brands?.includes('Microsoft Edge') || (!brands && /\bEdg\//.test(ua))
+				? 'Edge'
+				: brands?.includes('Google Chrome') || (!brands && /\bChrome\//.test(ua))
+					? 'Chrome'
+					: 'the browser';
 		this.bridgeSupported = typeof WebSocket !== 'undefined' && !mobile;
 		this.bluetoothMac ||= loadMac();
 
@@ -287,6 +360,7 @@ export class Printer {
 	async connect(): Promise<void> {
 		if (this.connection !== 'disconnected' || !this.usbSupported) return;
 		this.message = null;
+		this.notice = null;
 
 		let device: USBDevice;
 		try {
@@ -304,11 +378,12 @@ export class Printer {
 	/**
 	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
 	 * its service lookup lands on the printer's Apple accessory channel), first try the
-	 * printer's serial port directly; no address is needed for that. If the chooser is closed
-	 * without a port, the port does not open, or the printer does not answer through it, fall
-	 * back to the Pocket Print bridge on this computer, which finds the printer from its
-	 * pairing. `bridgeHelp` asks the user to start the bridge only when it was needed and is not
-	 * running.
+	 * printer's serial port directly; no address is needed for that. On a Mac in Chrome or Edge,
+	 * first try that Apple accessory channel instead, through iAP2 (`#connectAccessory`). If the
+	 * chooser is closed without a port, the port does not open, or the printer does not answer
+	 * through it, fall back to the Pocket Print bridge on this computer, which finds the printer
+	 * from its pairing. `bridgeHelp` asks the user to start the bridge only when it was needed
+	 * and is not running.
 	 *
 	 * Once a link is open, the path is detected (`#attachBluetooth`): `device_info` in plaintext
 	 * first. A printer added to the Mi Home app answers it, and the connection stays plaintext.
@@ -325,9 +400,19 @@ export class Printer {
 		if (this.connection !== 'disconnected') return;
 		this.cancelBluetoothChoice();
 		this.message = null;
+		this.notice = null;
 		this.bridgeHelp = false;
+		try {
+			await this.#connectBluetooth();
+		} finally {
+			this.connectStep = null;
+		}
+	}
 
+	async #connectBluetooth(): Promise<void> {
 		let directFailure: string | null = null;
+		/** What to say if the bridge connects after the Mac's direct route did not. */
+		let bridgeNotice: string | null = null;
 		if (this.directBluetooth) {
 			// Only the legacy path needs it, and only for a printer not added to Mi Home.
 			const mac = normalizeMac(this.bluetoothMac);
@@ -357,23 +442,13 @@ export class Printer {
 					fresh ? WebSerialTransport.reopen(port, mac) : WebSerialTransport.open(port, mac);
 				const path = await this.#attachBluetooth(open, mac, true, seen);
 				this.bluetoothRoute = 'direct';
-				this.#record({
-					at: Date.now(),
-					dir: 'note',
-					text: `connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]})`
-				});
+				this.#note(`connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]})`);
 				if (path === 'legacy' && mac) {
 					// The address worked: remember it.
 					this.bluetoothMac = mac;
 					saveMac(mac);
-				} else if (!loadMac()) {
-					// The printer named its own Bluetooth address in device_info. It fills a gap, for
-					// a later legacy connection; it never replaces an address a connection proved.
-					const reported = normalizeMac(String(this.info?.mac ?? ''));
-					if (reported) {
-						saveMac(reported);
-						this.bluetoothMac = reported;
-					}
+				} else {
+					this.#rememberReportedMac();
 				}
 				return;
 			} catch (error) {
@@ -393,12 +468,20 @@ export class Printer {
 				directFailure =
 					`${describeConnectFailure(error, 'bluetooth')}` +
 					(seen.printer ? '' : ' Check that you picked the printer in the list (its Bluetooth name).');
-				this.#record({
-					at: Date.now(),
-					dir: 'note',
-					text: `direct Bluetooth (Web Serial) did not work: ${directFailure}${this.bridgeSupported ? ' Trying the bridge.' : ''}`
-				});
+				this.#note(
+					`direct Bluetooth (Web Serial) did not work: ${directFailure}${this.bridgeSupported ? ' Trying the bridge.' : ''}`
+				);
 			}
+		} else if (this.accessoryBluetooth) {
+			const outcome = await this.#connectAccessory();
+			if (outcome.kind === 'connected' || outcome.kind === 'stopped') return;
+			if (outcome.kind === 'chooser-closed') {
+				// Not an error, but the printer may not have been in the list: the bridge can still reach it.
+				if (this.bridgeSupported && this.connection === 'disconnected') await this.#connectThroughBridge(null);
+				return;
+			}
+			directFailure = outcome.reason;
+			bridgeNotice = outcome.notice;
 		}
 
 		if (!this.bridgeSupported) {
@@ -408,6 +491,124 @@ export class Printer {
 			return;
 		}
 		await this.#connectThroughBridge(directFailure ? `Could not connect directly. ${directFailure}` : null);
+		if (bridgeNotice && this.connection === 'connected') this.notice = bridgeNotice;
+	}
+
+	/**
+	 * The direct route on a Mac in Chromium: iAP2 on the printer's Apple accessory channel
+	 * (Iap2Transport), through the port this site was already allowed or the one picked in the
+	 * chooser, then the plaintext probe as on every route. Plaintext only: a printer not added to
+	 * Mi Home (-8201), and anything else that fails here, is left to the bridge, which has the
+	 * address for the legacy path; the outcome says why, for the log and the user.
+	 *
+	 * macOS lets Chrome open the port once per run: once this page has opened it, it is not
+	 * tried again (closing it, on a failure here or on Disconnect, spends it), and the bridge
+	 * takes over with a hint that restarting the browser brings the direct route back. The
+	 * first open often fails after ~10 s and an immediate second one works (Iap2Transport.open
+	 * does both), so `connectStep` tells the user it is still going.
+	 */
+	async #connectAccessory(): Promise<AccessoryOutcome> {
+		const browser = this.browserName;
+		let port: SerialPortLike;
+		try {
+			const granted = await grantedBluetoothPort();
+			if (granted && this.#spentPorts.has(granted)) return this.#accessorySpent();
+			port = granted ?? (await requestBluetoothPort());
+		} catch (error) {
+			if (error instanceof DOMException && error.name === 'NotFoundError') return { kind: 'chooser-closed' };
+			return this.#accessoryFailed(describe(error), null);
+		}
+		// A USB printer may have connected while the chooser was open. The port is not open yet.
+		if (this.connection !== 'disconnected') return { kind: 'stopped' };
+		if (this.#spentPorts.has(port)) return this.#accessorySpent();
+
+		this.connection = 'connecting';
+		this.link = 'bluetooth';
+		this.connectStep = ACCESSORY_STEP.opening;
+		let transport: Iap2Transport;
+		try {
+			transport = await Iap2Transport.open(port, {
+				timing: this.#iap2Timing,
+				log: (text) => this.#note(text),
+				onStep: (step) => (this.connectStep = ACCESSORY_STEP[step])
+			});
+		} catch (error) {
+			const stage = error instanceof Iap2Error ? error.stage : 'setup';
+			// It opened, and was closed again: this run of the browser cannot open it again.
+			if (stage !== 'open') this.#spentPorts.add(port);
+			const reason = describeConnectFailure(error, 'bluetooth');
+			if (stage === 'detect') {
+				// Nothing iAP2 came back: most likely not the printer. Forget the port, so the next
+				// try shows the list again.
+				void port.forget?.().catch(() => {});
+				return this.#accessoryFailed(`${reason} Check that you picked the printer in the list (its Bluetooth name).`, null);
+			}
+			if (stage === 'open') {
+				// The printer may be off, or this run of the browser has used the port before.
+				return this.#accessoryFailed(
+					`${reason} If ${browser} connected to the printer directly before, ${restartHint(browser).replace(/^Q/, 'q')}`,
+					`Connected through the Pocket Print bridge: ${browser} could not open the printer's Bluetooth connection. ${restartHint(browser)}`
+				);
+			}
+			return this.#accessoryFailed(reason, null);
+		}
+		this.#spentPorts.add(port);
+		this.connectStep = ACCESSORY_STEP.checking;
+		try {
+			await this.#attach(transport, iap2WireFormat(), (client) => this.#probeAccessory(client));
+		} catch (error) {
+			// #attach closed the transport, and with it the port.
+			if (isNotActivatedRefusal(error)) {
+				return this.#accessoryFailed(NOT_ADDED_FOR_DIRECT, `Connected through the Pocket Print bridge. ${NOT_ADDED_FOR_DIRECT}`);
+			}
+			return this.#accessoryFailed(describeConnectFailure(error, 'bluetooth'), null);
+		}
+		this.#accessoryPort = port;
+		this.bluetoothRoute = 'direct';
+		this.bluetoothPath = 'plain';
+		this.#note("connected over Bluetooth directly (Web Serial, iAP2 on the printer's accessory channel, plaintext)");
+		this.#rememberReportedMac();
+		return { kind: 'connected' };
+	}
+
+	/** The plaintext probe on the Mac's direct route: a refusal goes to the bridge, not to legacy. */
+	async #probeAccessory(client: PrinterClient): Promise<DeviceInfo> {
+		try {
+			return await client.getDeviceInfo();
+		} catch (error) {
+			if (isNotActivatedRefusal(error)) {
+				this.#note('the printer refused plaintext (-8201): it is not added to the Mi Home app; the bridge takes the legacy path');
+			}
+			throw error;
+		}
+	}
+
+	#accessorySpent(): AccessoryOutcome {
+		const browser = this.browserName;
+		this.#note(`direct Bluetooth (iAP2) skipped: this page already opened the printer's port, and macOS lets ${browser} open it only once per run`);
+		return {
+			kind: 'failed',
+			reason: `On a Mac, ${browser} can open the printer's Bluetooth connection only once per run. ${restartHint(browser)}`,
+			notice: `Connected through the Pocket Print bridge. ${restartHint(browser)}`
+		};
+	}
+
+	#accessoryFailed(reason: string, notice: string | null): AccessoryOutcome {
+		this.#note(`direct Bluetooth (iAP2) did not work: ${reason}${this.bridgeSupported ? ' Trying the bridge.' : ''}`);
+		return { kind: 'failed', reason, notice };
+	}
+
+	/**
+	 * The printer named its own Bluetooth address in device_info. It fills a gap, for a later
+	 * legacy connection; it never replaces an address a connection proved.
+	 */
+	#rememberReportedMac(): void {
+		if (loadMac()) return;
+		const reported = normalizeMac(String(this.info?.mac ?? ''));
+		if (reported) {
+			saveMac(reported);
+			this.bluetoothMac = reported;
+		}
 	}
 
 	/** After `connectBluetooth` offered several printers: connect to this one. */
@@ -442,6 +643,7 @@ export class Printer {
 	async #connectThroughBridge(notRunning: string | null): Promise<void> {
 		this.connection = 'connecting';
 		this.link = 'bluetooth';
+		this.connectStep = BRIDGE_STEP;
 		let session: BridgeSession;
 		try {
 			session = await BridgeSession.connect();
@@ -739,6 +941,14 @@ export class Printer {
 
 	#lost(message: string | null): void {
 		this.#stopPolling();
+		// The Mac's direct route: its port is closed now, and this run of the browser cannot open
+		// it again. Say so, whether the user disconnected or the link went away.
+		const spent = this.#accessoryPort !== null;
+		this.#accessoryPort = null;
+		if (spent) {
+			if (message) message = `${message} ${oncePerRun(this.browserName)}`;
+			else this.notice = `Disconnected. ${oncePerRun(this.browserName)}`;
+		}
 		this.#client = null;
 		this.#device = null;
 		this.link = null;
@@ -767,6 +977,10 @@ export class Printer {
 
 	#record(entry: WireLogEntry): void {
 		this.log = [...this.log.slice(-(LOG_LIMIT - 1)), entry];
+	}
+
+	#note(text: string): void {
+		this.#record({ at: Date.now(), dir: 'note', text });
 	}
 }
 
