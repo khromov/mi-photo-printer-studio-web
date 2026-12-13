@@ -141,27 +141,43 @@ When something goes wrong the app stops and reports where. It never sends a canc
 resume to "recover".
 
 Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
-and the Web Serial transport has its own floor, `assertSafeLegacyFrames` in `guard.ts`: only
-well-formed legacy type-2 frames, JSON requests on channel 1 and image frames on channel 2; the
-decrypted command gets exactly the checks above. The DH handshake (channel 255), the AES
-channels (3 and 4), BLE and anything to do with Xiaomi registration are never sent.
+and both Bluetooth transports have their own floor, which the bridge applies again:
+`assertSafeBluetoothFrames` in `guard.ts`. It passes only well-formed requests in plaintext
+(type 0) or legacy (type 2) frames: JSON commands as single packages on channel 1, whose body
+(decrypted, for type 2) gets exactly the checks above, and image frames on channel 2 with sane
+package numbers and a 5–992-byte (plaintext) or 5–896-byte (legacy) body. `arc_msg_sn` must
+equal `msg_sn` on plaintext frames and be 0 on legacy ones; plaintext file frames are split
+only when there are several, legacy ones always. Without the printer's address a transport
+refuses every legacy frame. The DH handshake (channel 255), the AES channels (3 and 4) and
+every other encryption type, BLE and anything to do with Xiaomi registration are never sent.
 
 ## Bluetooth
 
-The 1S gates normal Bluetooth commands behind Xiaomi registration, but one legacy path is
-open: **encryption type 2**, standard RC4 keyed with eight bytes taken from the printer's
-public Bluetooth address. No account, cloud, DH handshake or BLE write, and nothing on the
-printer changes. The key is public, so this is a compatibility codec, not security. The
-reverse engineering behind it is in private research notes, not in this repository.
+The 1S speaks Hannto frames on RFCOMM channel 1, and this app fills them in one of two ways.
+Neither needs an account, the cloud, a DH handshake or a BLE write, and nothing on the printer
+changes:
+
+- **Plaintext** (encryption type 0): the JSON as is. Only a printer that has been added to the
+  Xiaomi Mi Home app ("activated") takes it. The official plugin starts every connection this
+  way (and then upgrades to a DH/AES session, which this app does not do). A printer that was
+  never added answers every such command with
+  `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`.
+- **Legacy** (encryption type 2): standard RC4 keyed with eight bytes taken from the printer's
+  public Bluetooth address. Works on every 1S, added to Mi Home or not. The key is public, so
+  this is a compatibility codec, not security.
+
+The reverse engineering behind both is in private research notes, not in this repository.
 
 | | Status |
 | --- | --- |
-| Codec (key, RC4, frames, stream parser) | checked against fixed vectors from the Python reference and Hannto's SDK |
-| Read-only JSON on this path | **verified live** (firmware 2.1.2_0015): `mixed_status` and `get_prop ["device_info"]`, on RFCOMM channels 1 and 2 |
-| The local bridge on macOS | **verified live**: the app's own client → bridge → channel 1, no address typed |
+| Codecs (key, RC4, frames, stream parser) | checked against fixed vectors: legacy from the Python reference and Hannto's SDK, plaintext from the Python script that printed over it |
+| Legacy, read-only JSON | **verified live** (firmware 2.1.2_0015): `mixed_status` and `get_prop ["device_info"]`, on RFCOMM channels 1 and 2; also on a printer added to Mi Home |
+| Legacy, printing (`print_job` + file frames + `job_info`) | **verified live**: a photo printed on macOS through the bridge, with the values in `BLUETOOTH` in `config.ts` (from Hannto's SDK and the official plugin) |
+| Plaintext, read-only JSON and printing | **verified live** on a printer added to Mi Home (firmware 2.1.2_0015), from a Python script through the bridge's macOS RFCOMM helper: `mixed_status`, `get_prop ["device_info"]`, and a printed photo (209 frames in 3.8 s, about 55 s to print) |
+| The app's own plaintext flow (path detection, through the bridge or Web Serial) | not yet verified on hardware |
+| The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
 | Web Serial on macOS | **cannot work** with this printer, in Chrome or Firefox 162 (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
-| Printing (`print_job` + file frames + `job_info`) | **verified live**: a photo printed on macOS through the bridge, with the values in `BLUETOOTH` in `config.ts` (from Hannto's SDK and the official plugin) |
 
 The app itself shows none of this; it has a "Having issues? Report them on GitHub" link.
 
@@ -186,18 +202,31 @@ opens it, but the link closes before the printer answers `mixed_status`. Channel
 (channel 2) and work; nobody has tried.
 
 **What the app does** (`connectBluetooth` in `printer.svelte.ts`), behind one
-"Connect over Bluetooth" button:
+"Connect over Bluetooth" button. First the route:
 
-1. Not macOS, Web Serial available, an address in the field (pre-filled from USB
-   `device_info` or an earlier bridge connection, then remembered): try the printer's serial
-   port directly. A port the site was already allowed is reused without the chooser. Success
-   is a `mixed_status` reply; a port that does not open, a 5 s silence or an undecryptable
-   reply counts as failure, and so does closing the chooser without a port (the printer may
-   not have been listed). On a phone, an empty field asks for the address and closing the
-   chooser just stops: there is no bridge to fall back to.
+1. Not macOS, Web Serial available: try the printer's serial port directly, with or without
+   an address. A port the site was already allowed is reused without the chooser. A port that
+   does not open, a 5 s silence or an undecryptable reply counts as failure, and so does
+   closing the chooser without a port (the printer may not have been listed). On a phone,
+   closing the chooser just stops: there is no bridge to fall back to.
 2. Otherwise, or after that failure: the **Pocket Print bridge** on this computer (below). It
    reports the paired printers with their addresses, so nothing needs typing.
 3. Only if the bridge was needed and is not running, the panel explains how to start it.
+
+Then, on whichever link opened, the path (`#attachBluetooth`; one `PrinterClient` throughout,
+on `autoBluetoothWire` in `bluetooth.ts`):
+
+1. `get_prop ["device_info"]` in plaintext. Bridges before 0.2.0 end the session on a plaintext
+   frame, so through one of those (the version is in its hello) the app skips this and uses
+   legacy from the start.
+2. A reply: the printer was added to Mi Home. The connection stays plaintext, and the `mac` in
+   the reply is remembered (direct route) for a later legacy connection.
+3. `event.rpt_err` -8201: it was not. If the address is known (the bridge's pairing,
+   remembered, from USB `device_info`, or typed), the same link carries on in legacy:
+   `mixed_status`, then `device_info`. If not, the app closes the link and asks for the
+   address; the field only appears then, with a note that adding the printer in Mi Home
+   removes the step. The port is kept, so the next press skips the chooser.
+4. No reply within 5 s: as before, the direct route failed (bridge fallback where there is one).
 
 **The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge@latest`, or
 `npm run bridge` from this repository) is a dependency-free Node CLI with a WebSocket server on
@@ -207,7 +236,8 @@ Windows PowerShell with its built-in C# compiler on Windows (Winsock `AF_BTH`). 
 only the app's origins (the published site; `http://localhost` and `127.0.0.1` for
 development; `--allow-origin` for more) through a loopback `Host`; lists and opens only
 *paired* photo printers (no scanning); holds one connection at a time; and runs every frame
-through the same `assertSafeLegacyFrames` floor the app uses, bundled from `guard.ts`. The
+through the same `assertSafeBluetoothFrames` floor the app uses, bundled from `guard.ts` (from
+0.2.0 it passes plaintext frames; 0.1.x refuses them, hence the version check above). The
 protocol between them is in [`bridge-protocol.ts`](src/lib/printer/bridge-protocol.ts), the
 app's side in [`local-bridge.ts`](src/lib/printer/local-bridge.ts). On the published site,
 Chrome asks once before a page may reach `127.0.0.1` (Local Network Access); that prompt only
@@ -216,38 +246,53 @@ answered.
 
 **Wire** ([`hannto.ts`](src/lib/printer/hannto.ts), [`bluetooth.ts`](src/lib/printer/bluetooth.ts)):
 
-- Key from the address `m0…m5` in display order: `m2 m5 m3 (m0 & 0x0f) (m3 & 0xf0) m0 m1 m4`.
-  Fresh RC4 state for every frame body, in both directions; nothing carries over.
 - Frame: `7e 64 00 channel interactive encoding | arc_msg_sn u32 | msg_sn u32 | package total
   u16 | package number u16 | attribute u16 | body | checksum | 7e`, little-endian; attribute
   = body length | encryption << 10 | split << 13; checksum = sum of bytes 1 … last body byte.
   No byte stuffing, so frames are found by length; the stream parser resyncs on the next
   `7e` after a bad candidate.
-- Command: compact JSON, RC4, channel 1, request 6, JSON encoding 3, package 1/1, type 2.
-  `{"method":"mixed_status","params":{},"id":1}` is a 66-byte frame. Replies come back the
-  same way and are matched by `id`, exactly as over USB.
+- Plaintext command: compact JSON as is, channel 1, request 6, JSON encoding 3, package 1/1,
+  no split flag, type 0, `arc_msg_sn` = `msg_sn` = a running sequence from 1, which is also the
+  JSON `id` (as the official plugin numbers them). `{"method":"mixed_status","params":{},"id":1}`
+  is the 66-byte frame `7e 64 00 01 06 03 01 00 00 00 01 00 00 00 01 00 01 00 2c 00`, the 44
+  JSON bytes, `c1 7e`. Replies are type-0 frames; trailing NUL bytes are dropped before parsing.
+- Plaintext image: file frames on channel 2, encoding 2, packages 1…N, the split flag when
+  N > 1, the sequence running on (one per frame, then `job_info` after it), each body job id
+  u32 LE + 988 JPEG bytes (the plugin's 992-byte body), three frames per write. A 205 KB
+  1040 × 1560 JPEG is 209 frames.
+- Legacy key from the address `m0…m5` in display order: `m2 m5 m3 (m0 & 0x0f) (m3 & 0xf0) m0
+  m1 m4`. Fresh RC4 state for every frame body, in both directions; nothing carries over.
+- Legacy command: compact JSON, RC4, channel 1, request 6, JSON encoding 3, package 1/1, type 2,
+  `arc_msg_sn` 0, `msg_sn` counting from 1. `{"method":"mixed_status","params":{},"id":1}` is a
+  66-byte frame here too. Replies come back the same way.
+- Legacy image: file frames on channel 2, encoding 2, split flag, packages 1…N, `arc_msg_sn` 0,
+  `msg_sn` = package number, each body RC4(job id u32 LE + 892 JPEG bytes), three frames per
+  write.
+- On both: `print_job` with `channel: 528` (what the official plugin sends over Classic
+  Bluetooth on Android; USB uses 2). Replies are matched by `id`, exactly as over USB. Nothing
+  acknowledges the file frames; a reported error stops the transfer. Then `job_info` polling;
+  its result is a list, `[{"job_id":…,"job_state":"downloading"|"printing"|"finished",…}]`.
 - A command the printer cannot take is answered with an id-less
   `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`, which
-  fails the waiting request at once. A reply that does not decrypt to JSON fails it too: both
-  almost always mean a wrong address.
-- Image: `print_job` with `channel: 528` (what the official plugin sends over
-  Classic Bluetooth on Android; USB uses 2), then file frames on channel 2, encoding 2, split
-  flag, packages 1…N, each body RC4(job id u32 LE + 892 JPEG bytes), three frames per write.
-  Nothing acknowledges them; a reported error stops the transfer. Then `job_info` polling.
+  fails the waiting request at once. In plaintext that means the printer is not added to Mi
+  Home. On the legacy path, it and a reply that does not decrypt to JSON almost always mean a
+  wrong address.
 
-**The address** (direct route only) is typed into the Printer panel, filled in from USB
-`device_info`, or taken from the bridge's pairing list, and after a successful Bluetooth
-connection remembered in this browser's `localStorage`. Only the address: the key is
-recomputed from it every time.
+**The address** is only needed on the legacy path, so only for a printer not added to Mi Home.
+It is taken from the bridge's pairing list, filled in from USB `device_info`, taken from the
+plaintext `device_info` of a printer that was added, or typed into the Printer panel when the
+app asks for it, and after a successful Bluetooth connection remembered in this browser's
+`localStorage`. Only the address: the key is recomputed from it every time.
 
 **Live check without the browser.** [`scripts/bluetooth-smoke.ts`](scripts/bluetooth-smoke.ts)
 loads the app's own `hannto.ts` into Node (23.6+), checks the offline vectors, and only with
 `--live` sends one read-only `mixed_status` through the bridge's macOS helper
-(`bridge/dist/pocket-print-rfcomm`, built by `npm run bridge:build`):
+(`bridge/dist/pocket-print-rfcomm`, built by `npm run bridge:build`), on the legacy path, or
+with `--plain` in plaintext (the helper still needs the address to open the link):
 
 ```sh
 node scripts/bluetooth-smoke.ts --mac <address>                                   # offline only
-node scripts/bluetooth-smoke.ts --mac <address> --live [--channel 2] [--helper <path>]
+node scripts/bluetooth-smoke.ts --mac <address> --live [--plain] [--channel 2] [--helper <path>]
 ```
 
 It is dev-only and not part of the app. The tests never use a real address; they use a made-up,
@@ -327,15 +372,20 @@ photos and no device identifiers.
   denylist, the crop geometry and the safe-area formula.
 - **Tested on a real printer (macOS, Chrome):** connecting over WebUSB, the status readout and
   printing a browser-encoded 1040 × 1560 JPEG end to end. The protocol was first worked out with
-  a Python script (626 × 939 and 1040 × 1560 both print). Over Bluetooth: status, device info
-  and a printed photo through the bridge on macOS, and directly over Web Serial in Chrome on
-  Android.
-- Bluetooth, against the fake printer speaking type-2 frames and a mock Web Serial port: the
-  codec vectors, fragmented / junk / truncated / bad-checksum input, error events, wrong-address
-  handling, the print flow's frames, and the Bluetooth floor. The bridge over real sockets with
-  a fake platform: the WebSocket server, origin / host refusal, pairing-list-only opens, the
-  floor, one session at a time, link loss, and the app's client end to end (status and a
-  print). The route choice (serial first, bridge fallback, instructions only when needed).
+  a Python script (626 × 939 and 1040 × 1560 both print). Over Bluetooth on the legacy path:
+  status, device info and a printed photo through the bridge on macOS, and directly over Web
+  Serial in Chrome on Android. In plaintext, from a Python script: status, device info and a
+  printed photo.
+- Bluetooth, against the fake printer (added to Mi Home or not) and a mock Web Serial port: the
+  codec vectors of both paths, fragmented / junk / truncated / bad-checksum input, NUL-ended
+  replies, error events, wrong-address handling, the print flow's frames on both paths
+  (chunk sizes, sequence numbers, split flag, frames per write), and the Bluetooth floor. The
+  bridge over real sockets with a fake platform: the WebSocket server, origin / host refusal,
+  pairing-list-only opens, the floor, one session at a time, link loss, and the app's client
+  end to end (status and a print, plaintext and legacy). The route and path choice (serial
+  first with or without an address, bridge fallback, instructions only when needed;
+  plaintext, legacy on -8201 with a known address, asking for it otherwise, legacy only
+  through a 0.1.x bridge).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
-  USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: Web Serial on
-  Windows and Linux, and the bridge's Linux and Windows helpers.
+  USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the app's own
+  plaintext flow, Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
