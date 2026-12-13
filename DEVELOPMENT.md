@@ -60,7 +60,7 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
    margin, like the official app's collages) or **Fit** (whole photo, white border). Drag or
    use the position slider, rotate. The dashed **safe area** shows what survives the
    printer's edge trim.
-3. **Connect by USB** (or **Connect over Bluetooth**), then **Print**. Progress: prepare → send (chunk n/N) → print → done.
+3. **Connect over Bluetooth** (or **Connect by USB**), then **Print**. Progress: prepare → send (chunk n/N) → print → done.
    A print takes about 50 s; the first one after loading a pack also ejects the orange card
    and takes about 90 s.
 

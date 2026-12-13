@@ -138,17 +138,6 @@
 			</button>
 		</div>
 	{:else}
-		{#if printer.usbSupported}
-			<div class="actions">
-				<button type="button" class="btn wide" disabled={connecting} onclick={() => printer.connect()}>
-					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-						<path d="M9 1.5v9M5.5 4.5 9 1.5l3.5 3M4 8.5v2.2a5 5 0 0 0 10 0V8.5M9 15.7v1.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-					</svg>
-					{connecting && printer.link === 'usb' ? 'Connecting…' : 'Connect by USB'}
-				</button>
-			</div>
-		{/if}
-
 		{#if printer.bluetoothOffered}
 			<form
 				class="bluetooth"
@@ -195,6 +184,17 @@
 					</p>
 				{/if}
 			</form>
+		{/if}
+
+		{#if printer.usbSupported}
+			<div class="actions">
+				<button type="button" class="btn wide" disabled={connecting} onclick={() => printer.connect()}>
+					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+						<path d="M9 1.5v9M5.5 4.5 9 1.5l3.5 3M4 8.5v2.2a5 5 0 0 0 10 0V8.5M9 15.7v1.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+					{connecting && printer.link === 'usb' ? 'Connecting…' : 'Connect by USB'}
+				</button>
+			</div>
 		{/if}
 
 		{#if printer.bluetoothChoices}
