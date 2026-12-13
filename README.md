@@ -20,9 +20,16 @@ Unofficial: not affiliated with or endorsed by Xiaomi or Hannto.
 **Bluetooth.** Pair the printer with your computer, then press **Connect over Bluetooth**. This
 works in Firefox too. If the printer has been added to the Xiaomi Mi Home app, that's all;
 otherwise the app may ask for the printer's Bluetooth address (it's in your Bluetooth
-settings). If the browser can't reach the printer by itself (on a Mac it never can), the app
-asks you to run the small Pocket Print bridge, `npx pocket-print-bridge@latest`, and keep it
-open while you print. The bridge finds the address by itself.
+settings). If the browser can't reach the printer by itself, the app asks you to run the small
+Pocket Print bridge, `npx pocket-print-bridge@latest`, and keep it open while you print. The
+bridge finds the address by itself.
+
+**Mac.** Chrome and Edge connect over Bluetooth directly if the printer has been added to the
+Mi Home app: press **Connect over Bluetooth** and pick the printer. Connecting takes about 15
+seconds. Otherwise (Firefox or Safari, or a printer not added to Mi Home) the app uses the
+bridge. Chrome can connect directly only once each time it runs: after you disconnect, or
+after the printer switches itself off (about 10 minutes after the last print), the app uses the
+bridge, and quitting Chrome (⌘Q) and reopening it lets it connect directly again.
 
 **Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed. Pair the
 printer with your phone and press **Connect over Bluetooth**. No address is needed if the
