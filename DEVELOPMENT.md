@@ -49,8 +49,8 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
 - Tested path: macOS. On Windows the interface is printer-class, so the stock printer driver
   will probably hold it and WebUSB cannot claim it without a WinUSB driver. Untested.
 - Bluetooth needs the printer paired with the computer first, and either **Web Serial**
-  (desktop Chrome or Edge, Firefox 151+, Chrome on Android; on macOS only Chrome and Edge, and
-  only for a printer added to Mi Home) or the local bridge. See [Bluetooth](#bluetooth).
+  (desktop Chrome or Edge, Firefox 151+, Chrome on Android; on macOS Chrome and Edge, through
+  the printer's Apple accessory channel) or the local bridge. See [Bluetooth](#bluetooth).
 
 ## How the editor behaves
 
@@ -80,7 +80,7 @@ All print parameters are in [`src/lib/printer/config.ts`](src/lib/printer/config
 | ZINK tone | off. Levels `medium` / `strong` in `ZINK_TONE.levels` (floor, ceiling, red); `ZINK_TONE.recommended` is `medium` |
 | Landscape auto-rotate | on, 90° clockwise |
 | USB ids, chunk size, job parameters, timeouts | as verified |
-| Bluetooth on a Mac (iAP2) | `IAP2.timing`: one file frame per 250 ms (printed fine at 300 and 200 ms; the printer gave up near 95 ms), 50 ms after every acknowledgement, resends after 1.5 s, at most 6 per packet; see [the direct route on a Mac](#the-direct-route-on-a-mac-iap2) |
+| Bluetooth on a Mac (iAP2) | `IAP2.timing`: one file frame per 250 ms (~3.6 KB/s with 918-byte legacy frames, about 58 s for a photo; printed fine at 3.3 to 4.9 KB/s, the printer gave up near 10.6 KB/s), 50 ms after every acknowledgement, resends after 1.5 s, at most 6 per packet; `IAP2.printJobChannel` 16; see [the direct route on a Mac](#the-direct-route-on-a-mac-iap2) |
 
 ### ZINK tone
 
@@ -156,8 +156,9 @@ refuses every legacy frame. The DH handshake (channel 255), the AES channels (3 
 every other encryption type, BLE and anything to do with Xiaomi registration are never sent.
 
 On the iAP2 route (Chrome or Edge on a Mac) the transport runs every Hannto frame through the
-same floor before wrapping it (on a copy, so the bytes checked are the bytes sent), without an
-address, so only plaintext frames pass. Below that, `assertSafeIap2Packet` checks every packet
+same floor before wrapping it (on a copy, so the bytes checked are the bytes sent), keyed from
+the address the printer named and limited to legacy frames, so a plaintext frame never passes
+there. Below that, `assertSafeIap2Packet` checks every packet
 the link writes: the iAP2 detect, a SYN+ACK that echoes the printer's own link parameters, bare
 ACKs, External Accessory data for the app's own session while it is started, and on the control
 session exactly one of seven messages with exactly the app's parameters
@@ -190,7 +191,11 @@ every plaintext one. Nothing persists: a fresh connection starts over. Every ref
 for the wrong mode, the wrong key or a printer not added to Mi Home, is the same plaintext
 (type-0) frame, `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`,
 never a type-2 one. So a connection never carries both paths: trying the other one means
-closing the link and opening a fresh one.
+closing the link and opening a fresh one. The lock belongs to the RFCOMM link, not to anything
+inside it: on the Mac's iAP2 route (seen live, read-only, on a printer added to Mi Home),
+plaintext first, then the External Accessory session stopped and started again (with the same
+id or a new one), and legacy is still refused with -8201; and legacy first locks out plaintext
+the same way.
 
 The reverse engineering behind both is in private research notes, not in this repository.
 
@@ -207,10 +212,12 @@ The reverse engineering behind both is in private research notes, not in this re
 | The app's plaintext flow over Web Serial on Android | **verified live** in Chrome 158 on Android 13: connected without an address (plaintext), and printed a photo (299 frames, about 16 s to transfer). Chrome's chooser first said "No compatible devices found" for a printer that was paired long before; forgetting it and pairing again (printer on) fixed that, so Android's cached service list was stale |
 | Plaintext over Web Serial on Windows / Linux; the -8201 trigger for the reconnect | not yet tried on hardware (the test printer is added to Mi Home, so it never refuses the plaintext probe) |
 | The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
-| The direct route on a Mac: iAP2 on channel 22 through Web Serial, plaintext | **verified live** in Chrome 159 on macOS 27 (firmware 2.1.2_0015): the open retry, link set-up, status, device info, and the test pattern printed at 300 and at 200 ms per file frame (jobs 19 and 20: 209 frames, no resends, acknowledgements flat at 40 / 47 ms); `print_job` channel 16 |
+| The direct route on a Mac: iAP2 on channel 22 through Web Serial, legacy with the address from the identification | **verified live** in Chrome 159 on macOS 27 (firmware 2.1.2_0015), on a printer added to Mi Home: the address read from identification parameter 17/3 (equal to `device_info.mac`), legacy `mixed_status` as the first frame and `device_info`, and the test pattern printed at 250 ms per file frame (job 21: 231 × 918-byte frames, one packet each, 57.8 s, no resends, acknowledgements flat at about 28 ms; `print_job` channel 16) |
+| Plaintext inside the iAP2 session (the route before it went legacy-first) | **verified live**: status, device info and the test pattern printed at 300 and at 200 ms per file frame (jobs 19 and 20: 209 frames, no resends, acknowledgements flat at 40 / 47 ms) |
+| The lock belongs to the RFCOMM link, not the External Accessory session | **verified live**, read-only: plaintext first, session stopped and started again (same or new id), then legacy: -8201; legacy first locks out plaintext the same way |
 | The two macOS quirks (first open fails after 10 s, one open per Chrome run) and the app's handling of them | **verified live**: retry, Disconnect notice, the next connect through the bridge, a reloaded page falling back to the bridge, direct again after quitting Chrome |
 | A refused bridge open right after Chrome's failed opens, retried | **verified live**: refused on every such attempt; one retry through a new session connected in two runs of three, hence up to three |
-| The direct route on a Mac in Edge, on older macOS, with a printer not added to Mi Home | not tried on hardware (the -8201 fallback is tested against the fake printer) |
+| The direct route on a Mac in Edge, on older macOS, with a printer not added to Mi Home | not tried on hardware (legacy is the same for every 1S, and works on one not added to Mi Home through the bridge; on this route it is tested against the fake printer) |
 | Web Serial in Firefox on macOS | **cannot work**: it opens the system's tty for the printer, which passes no bytes (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
 
@@ -246,17 +253,20 @@ Other OSes may resolve `0x1101` to the unnamed record (channel 2) and work; nobo
    closing the chooser without a port (the printer may not have been listed). On a phone,
    closing the chooser just stops: there is no bridge to fall back to.
 2. macOS in Chrome or Edge (Chromium, from the client hints): try the printer's Apple accessory
-   channel through iAP2 (`#connectAccessory`), plaintext only. Any failure there goes to the
-   bridge, with the reason in the wire log: the chooser closed, the port not opening, no iAP2
-   within 8 s (the port is then forgotten: probably not the printer), the link or set-up
-   failing, the probe refused with -8201 (not added to Mi Home: the bridge takes the legacy
-   path) or not answered. A port this page has opened is not tried again (below).
+   channel through iAP2 (`#connectAccessory`), on the legacy path from the first frame, keyed
+   from the Bluetooth address the printer names in its iAP2 identification: every 1S, added to
+   Mi Home or not, nothing typed. Any failure there goes to the bridge, with the reason in the
+   wire log: the chooser closed, the port not opening, no iAP2 within 8 s (the port is then
+   forgotten: probably not the printer), the link or set-up failing, no usable address in the
+   identification, a request refused (-8201: a wrong key or an unexpected refusal) or not
+   answered. A port this page has opened is not tried again (below).
 3. Otherwise, or after that failure: the **Pocket Print bridge** on this computer (below). It
    reports the paired printers with their addresses, so nothing needs typing.
 4. Only if the bridge was needed and is not running, the panel explains how to start it.
 
-Then the path (`#attachBluetooth`), one link per path and one wire per link (`plainWireFormat`
-or `legacyWireFormat` in `bluetooth.ts`):
+Then the path (`#attachBluetooth`, on the serial route and through the bridge; the Mac's iAP2
+route is legacy from the start, below), one link per path and one wire per link
+(`plainWireFormat` or `legacyWireFormat` in `bluetooth.ts`):
 
 1. `get_prop ["device_info"]` in plaintext, as the first frame on the link that opened.
    Bridges before 0.2.0 end the session on a plaintext frame, so through one of those (the
@@ -382,24 +392,34 @@ layouts from JJTech0130's public iAP2 dissector and handshake notes):
 3. Authentication: the app asks for the printer's certificate and a challenge response (it has
    a real MFi chip), checks neither, and reports authentication as succeeded. Identification:
    the protocol id of `com.hannto.mint` is taken from the printer's list by name (5 on the
-   1S). Then StartExternalAccessoryProtocolSession, session id 1.
-4. Plaintext Hannto frames go in that session, each packet's data prefixed with the session
-   id, and the replies come back the same way. The same plaintext wire as elsewhere
-   (`iap2WireFormat`: one file frame per write, `print_job` with `channel: 16`, what the
-   official plugin sends on iOS); the probe is the usual plaintext `device_info`. Legacy is
-   never tried on this route.
+   1S), and the printer's Bluetooth address from its Bluetooth transport component (parameter
+   17, sub-parameter 3: 6 raw bytes in display order, the first octet first; the same as
+   `mac` in its `device_info`). The address is never logged. Without a usable one (missing,
+   not 6 bytes, all zeros) the route stops here and the bridge takes over. Then
+   StartExternalAccessoryProtocolSession, session id 1.
+4. Legacy Hannto frames (RC4 keyed from that address) go in that session, each packet's data
+   prefixed with the session id, and the replies come back the same way: the same legacy wire
+   as elsewhere (`iap2WireFormat`: one file frame per write, `print_job` with `channel: 16`,
+   what the official plugin sends on iOS, i.e. over this route), `mixed_status` first. No
+   plaintext probe: the printer fixes the link's mode with its first frame, a second link
+   would need a browser restart here, and legacy works on every 1S. So every 1S connects
+   directly on a Mac, added to Mi Home or not, with nothing to type. A -8201 here means a
+   wrong key or an unexpected refusal; the bridge is tried next.
 
 **Pacing.** Link-level acknowledgements do not protect the printer: its External Accessory
 path is slower than its iAP2 link. File frames about 95 ms apart (~10.6 KB/s) were
 acknowledged at first, then after about 70 frames the printer stopped acknowledging and dropped
 the channel (job aborted, no sheet used). So: every Hannto frame starts a packet of its own and
-never shares one (two frames in one packet: neither is answered; a 1,014-byte file frame takes
-two packets); the next frame goes only once the previous one is acknowledged, plus 50 ms (a
-request within ~30 ms of the last acknowledgement can be dropped); and file frames start at
-least `fileFrameIntervalMs` apart, 250 ms by default. Measured on the test printer with the
-1040 × 1560 test pattern (209 frames): at 300 ms the transfer took 62.6 s and at 200 ms
-41.8 s, both printed fine with no resends and acknowledgements flat through the transfer
-(40 and 47 ms on average); about one frame a second printed too. A file frame acknowledged
+never shares one (two frames in one packet: neither is answered; a 918-byte legacy file frame
+fits one 960-byte packet); the next frame goes only once the previous one is acknowledged,
+plus 50 ms (a request within ~30 ms of the last acknowledgement can be dropped); and file
+frames start at least `fileFrameIntervalMs` apart, 250 ms by default: about 3.6 KB/s, 58 s
+for a 205 KB photo (231 frames). Measured on the test printer with the 1040 × 1560 test
+pattern: in legacy at 250 ms (job 21) 231 frames went in 57.8 s, one packet each, no resends,
+acknowledged in 28 ms on average and flat through the transfer (28 ms in the first quarter,
+29 ms in the last); earlier, in plaintext (1,014-byte frames, two packets each), 300 ms
+(62.6 s) and 200 ms (41.8 s) printed fine too, flat at 40 and 47 ms; about one frame a second
+printed as well. A file frame acknowledged
 slower than 500 ms, or resent, doubles the interval (up to 2 s) until 20 prompt frames halve it
 again. The wire log ends each transfer with a summary line (frames, packets, resends,
 acknowledgement times in the first and last quarter), meant for bug reports. A hidden tab's
@@ -515,9 +535,11 @@ photos and no device identifiers.
   Python script, then the app's own flow through the bridge 0.2.0 on macOS and directly over
   Web Serial in Chrome on Android (detected without an address, a printed photo on each), and
   the app staying on legacy through a 0.1.x bridge. On a Mac in Chrome, directly through iAP2:
-  the open retry, status, device info, two printed photos (300 and 200 ms per file frame), the
-  Disconnect notice, the bridge fallback after a direct connection and in a reloaded page
-  (with the bridge retry), and a direct connection again after quitting Chrome.
+  the open retry, the printer's address from its identification, legacy status and device info
+  as the first frames, a printed photo on the legacy path (250 ms per file frame) and, before
+  the route went legacy-first, two in plaintext (300 and 200 ms), the Disconnect notice, the
+  bridge fallback after a direct connection and in a reloaded page (with the bridge retry),
+  and a direct connection again after quitting Chrome.
 - Bluetooth, against the fake printer (added to Mi Home or not) and a mock Web Serial port: the
   codec vectors of both paths, fragmented / junk / truncated / bad-checksum input, NUL-ended
   replies, error events, wrong-address handling, the print flow's frames on both paths
@@ -532,19 +554,22 @@ photos and no device identifiers.
   instructions only when needed; plaintext, a fresh legacy link after -8201 or silence with a
   known address on both routes, asking for the address otherwise, legacy only through a 0.1.x
   bridge or a 0.2.0 prerelease).
-- The iAP2 route, against an iAP2 accessory simulator in front of the fake printer (it keeps
-  the printer's mode lock, and the 1S's quirks: two frames in one packet go unanswered, a frame
-  too soon after an acknowledgement is ignored, file frames too fast stop the
-  acknowledgements) and a mock Web Serial port: the codec against the SYN a real 1S sent, link
-  set-up, authentication, identification by protocol name, the External Accessory session,
-  packet splitting, the window, acknowledgements and the gap after them, resends, the resend
-  cap, EAK, RST, duplicates, the pacing and its back-off, a full plaintext print (channel 16,
-  frame numbering, one frame per message), the iAP2 floor, the open retry, closing; and the
-  Mac's route choice (Chromium only), its fallbacks (no iAP2, a port that will not open, -8201,
-  a silent probe, the chooser closed), the once-per-run handling and the bridge retry.
+- The iAP2 route, against an iAP2 accessory simulator in front of the fake printer (it names
+  the printer's address in its identification, keeps the printer's mode lock per link however
+  often the session is restarted, and has the 1S's quirks: two frames in one packet go
+  unanswered, a frame too soon after an acknowledgement is ignored, file frames too fast stop
+  the acknowledgements) and a mock Web Serial port: the codec against the SYN a real 1S sent,
+  link set-up, authentication, identification by protocol name, the address (and a missing or
+  malformed one), the External Accessory session, packet splitting, the window,
+  acknowledgements and the gap after them, resends, the resend cap, EAK, RST, duplicates, the
+  pacing and its back-off, a full legacy print (channel 16, frame numbering, 918-byte frames,
+  one per packet), a printer not added to Mi Home, a wrong address (-8201), the floor (legacy
+  only, under the printer's key), the open retry, closing; and the Mac's route choice
+  (Chromium only), its fallbacks (no iAP2, a port that will not open, no usable address, a
+  refusal, no answer, the chooser closed), the once-per-run handling and the bridge retry.
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
   flow over Web Serial on Windows and Linux, the -8201 trigger for the legacy reconnect (on a printer not added to
   Mi Home; the reconnect itself was checked through the bridge), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
-  On a Mac: the iAP2 route in Edge and on macOS before 27, and its -8201 fallback (the test
-  printer is added to Mi Home).
+  On a Mac: the iAP2 route in Edge, on macOS before 27, and with a printer not added to Mi Home
+  (the test printer is added; legacy, which the route uses, works on every 1S elsewhere).
