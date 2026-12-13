@@ -235,10 +235,7 @@
 
 		<p class="hint"><strong>Tip.</strong> {CALIBRATION_HELP}</p>
 
-		<p class="hint">
-			Only settings verified on a real 1S are read or changed. Firmware, OTA, reset and service
-			commands are never sent.
-		</p>
+		<p class="hint">Firmware, OTA, reset and service commands are never sent.</p>
 
 		<details>
 			<summary class="eyebrow">Wire log ({printer.log.length})</summary>

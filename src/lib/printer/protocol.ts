@@ -22,6 +22,7 @@ import {
 	SETTINGS,
 	assertWritable,
 	commandKey,
+	isJobId,
 	parseSettingValues,
 	type SettingEntry,
 	type SettingValue,
@@ -165,10 +166,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isJobId(value: unknown): value is number {
-	return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
-}
-
 function isPositiveInteger(value: unknown): boolean {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
@@ -281,6 +278,16 @@ function isFailedJobState(state: string): boolean {
 	return s === 'canceled' || s === 'cancelled' || s === 'aborted' || s.includes('error');
 }
 
+/**
+ * A job the printer is done with: finished, cancelled or aborted. Nothing is left to cancel or
+ * resume. (A state with "error" in it stops the app's wait too, but the printer may still hold
+ * the job, waiting for Resume or Cancel.)
+ */
+export function isEndedJobState(state: string | null | undefined): boolean {
+	const s = state?.toLowerCase();
+	return s === 'finished' || s === 'canceled' || s === 'cancelled' || s === 'aborted';
+}
+
 function assertJpeg(data: Uint8Array): void {
 	if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) {
 		throw new PrinterError('bad-image', 'The image to print is not a JPEG. Nothing was sent.');
@@ -349,6 +356,11 @@ export interface PrinterErrorEvent {
  * `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`.
  */
 export function findErrorEvent(buffer: string): PrinterErrorEvent | null {
+	return findErrorEventAt(buffer)?.event ?? null;
+}
+
+/** `findErrorEvent`, plus where that event ends in the buffer. */
+function findErrorEventAt(buffer: string): { event: PrinterErrorEvent; end: number } | null {
 	let from = 0;
 	for (;;) {
 		const start = buffer.indexOf('{', from);
@@ -361,7 +373,7 @@ export function findErrorEvent(buffer: string): PrinterErrorEvent | null {
 				const params = isPlainObject(parsed.params) ? parsed.params : {};
 				const code = typeof params.code === 'number' ? params.code : null;
 				const message = typeof params.message === 'string' ? params.message : '';
-				return { code, message, event: parsed };
+				return { event: { code, message, event: parsed }, end };
 			}
 		} catch {
 			// not JSON; keep scanning
@@ -394,8 +406,12 @@ export interface PrinterClientOptions {
 
 type Scan<T> =
 	| { done: true; value: T; end: number }
-	/** `error`: give up now. `unexpected`: something else arrived (see `settleMs`). */
-	| { done: false; unexpected?: string; error?: Error };
+	/**
+	 * `error`: give up now; `end`, if set, is where the text that caused it ends, and it is
+	 * consumed (it was this request's answer). `unexpected`: something else arrived (see
+	 * `settleMs`).
+	 */
+	| { done: false; unexpected?: string; error?: Error; end?: number };
 
 interface Waiter {
 	check(): void;
@@ -700,7 +716,10 @@ export class PrinterClient {
 	}
 
 	async #waitForJob(jobId: number, onProgress: (progress: PrintProgress) => void): Promise<void> {
-		let deadline = Date.now() + this.#timing.jobTimeoutMs;
+		const { jobTimeoutMs, maxPendingMs } = this.#timing;
+		let deadline = Date.now() + jobTimeoutMs;
+		// Pending time stops the clock, but only this far: the wait always ends.
+		const hardDeadline = deadline + maxPendingMs;
 		let polledAt = Date.now();
 		let lastState: string | null = null;
 		for (;;) {
@@ -716,7 +735,7 @@ export class PrinterClient {
 			// A pending job waits for the person (most often for paper, then Resume), who can also
 			// cancel it: the clock stops meanwhile, so the wait is not cut short under them.
 			const polled = Date.now();
-			if (jobState === 'pending') deadline += polled - polledAt;
+			if (jobState === 'pending') deadline = Math.min(hardDeadline, deadline + polled - polledAt);
 			polledAt = polled;
 			onProgress({ phase: 'printing', jobId, jobState });
 
@@ -738,11 +757,14 @@ export class PrinterClient {
 				throw new PrinterError('job-failed', message, jobState);
 			}
 			if (Date.now() >= deadline) {
+				const waiting =
+					lastState === 'pending'
+						? ' It is most likely out of paper: load paper, then press Resume, or Cancel.'
+						: '';
 				throw new PrinterError(
 					'job-failed',
-					`The job did not finish within ${seconds(this.#timing.jobTimeoutMs)} ` +
-						`(last state: ${lastState ? `"${lastState}"` : 'none reported'}). ` +
-						'Nothing was cancelled on the printer.',
+					`The job did not finish in time (last state: ${lastState ? `"${lastState}"` : 'none reported'}). ` +
+						`Nothing was cancelled on the printer.${waiting}`,
 					lastState
 				);
 			}
@@ -781,14 +803,15 @@ export class PrinterClient {
 			(buffer) => {
 				const found = findJsonReply(buffer, id);
 				if (found) return { done: true, value: found.reply, end: found.end };
-				const event = this.#wire.errorEvents ? findErrorEvent(buffer) : null;
-				if (event) {
+				const rejection = this.#wire.errorEvents ? findErrorEventAt(buffer) : null;
+				if (rejection) {
+					const { event, end } = rejection;
 					const error = new PrinterError(
 						'rpc',
 						`The printer rejected ${method}: ${describeErrorEvent(event)}`,
 						event.event
 					);
-					return { done: false, error };
+					return { done: false, error, end };
 				}
 				if (this.#unreadable !== null) {
 					const error = new PrinterError(
@@ -900,6 +923,8 @@ export class PrinterClient {
 				}
 				const { error } = result;
 				if (error) {
+					// Reported to this request, so not to anyone else (a running job) later.
+					if (result.end !== undefined) this.#rx = this.#rx.slice(result.end);
 					settle(() => reject(error));
 					return;
 				}

@@ -333,6 +333,24 @@ describe('printing over Bluetooth', () => {
 		expect(printer.fileFrames).toHaveLength(0);
 	});
 
+	it('keeps the print going when the printer refuses Resume pressed under it', async () => {
+		// The refusal is the Resume's answer, not the job's: it must not end the print.
+		const { printer, client } = setup({
+			jobStates: [...Array<string>(8).fill('pending'), 'printing', 'finished'],
+			errorEventMethods: ['resume_printer']
+		});
+		let pressed: Promise<unknown> | null = null;
+		const result = client.print(jpeg(3000), (progress) => {
+			if (progress.phase === 'printing' && progress.jobState === 'pending' && !pressed) {
+				pressed = client.writeSetting('resume_printer', null);
+				pressed.catch(() => {});
+			}
+		});
+		await expect(result).resolves.toMatchObject({ jobState: 'finished' });
+		await expect(pressed).rejects.toMatchObject({ code: 'rpc', message: expect.stringMatching(/resume_printer/) });
+		expect(printer.commands.map((command) => command.method)).toContain('resume_printer');
+	});
+
 	it('stops the transfer at the first error report and cancels nothing', async () => {
 		const { printer, client } = setup({ errorEventAfterFileFrames: 3 });
 		const error = await client.print(jpeg(20000)).catch((e: unknown) => e);

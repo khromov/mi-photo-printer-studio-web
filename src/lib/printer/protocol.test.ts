@@ -8,6 +8,7 @@ import {
 	encodeDataPacket,
 	encodeJsonCommand,
 	findJsonReply,
+	isEndedJobState,
 	isReadyToPrint,
 	splitChunks
 } from './protocol';
@@ -433,6 +434,30 @@ describe('print job', () => {
 		expect(methods(printer)).not.toContain('cancel_job');
 	});
 
+	it('cancels job 0 like any other: the same job id rule as printing', async () => {
+		const { printer, client } = connect({ methods: { cancel_job: () => ['OK'] } });
+		await after(5, client.writeSetting('cancel_job', 0));
+		expect(printer.frames.map(ascii)).toEqual(['cmd json\n{"method":"cancel_job","params":[0],"id":1}']);
+	});
+
+	it('stops waiting on a job pending for too long, says why, and cancels nothing', async () => {
+		const { printer, client } = connect({ jobStates: ['pending'] });
+		let settled = false;
+		const job = client.print(fakeJpeg(3000));
+		job.then(
+			() => (settled = true),
+			() => (settled = true)
+		);
+		// Well past the plain timeout: still waiting for paper.
+		await vi.advanceTimersByTimeAsync(TIMING.jobTimeoutMs * 3);
+		expect(settled).toBe(false);
+		await expect(after(TIMING.maxPendingMs, job)).rejects.toMatchObject({
+			code: 'job-failed',
+			message: expect.stringMatching(/"pending".*out of paper.*Resume/)
+		});
+		expect(new Set(methods(printer))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
+	});
+
 	it('gives up after the job timeout on a job stuck outside pending, cancelling nothing', async () => {
 		const { printer, client } = connect({ jobStates: ['printing'] });
 		await expect(after(TIMING.jobTimeoutMs + 5000, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
@@ -476,6 +501,20 @@ describe('print job', () => {
 		await expect(client.print(new Uint8Array(3000))).rejects.toMatchObject({ code: 'bad-image' });
 		expect(printer.frames).toHaveLength(before);
 	});
+});
+
+describe('isEndedJobState', () => {
+	it.each(['finished', 'canceled', 'cancelled', 'aborted', 'Finished'])('"%s" has ended', (state) => {
+		expect(isEndedJobState(state)).toBe(true);
+	});
+
+	// "error" states stop the app's wait, but the printer may still hold the job for Resume.
+	it.each(['pending', 'printing', 'downloading', 'error', 'paper_error', null, undefined])(
+		'"%s" has not',
+		(state) => {
+			expect(isEndedJobState(state)).toBe(false);
+		}
+	);
 });
 
 describe('allowlist', () => {
@@ -683,7 +722,7 @@ describe('settings registry enforcement', () => {
 		expect(printer.frames).toHaveLength(2);
 	});
 
-	it.each([null, 0, -1, 1.5, '7', true])(
+	it.each([null, -1, 1.5, '7', true, 2 ** 32])(
 		'refuses to cancel without a real job id (%s), before anything is sent',
 		async (value) => {
 			const { printer, client } = connect();

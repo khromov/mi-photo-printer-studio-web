@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { describeErrorCode } from '../printer/error-codes';
+	import { isEndedJobState } from '../printer/protocol';
 	import { SETTINGS, isSettingEnabled } from '../printer/settings';
 	import { editor } from '../state/editor.svelte';
 	import { printer, type JobPhase } from '../state/printer.svelte';
@@ -28,13 +29,13 @@
 	const job = $derived(printer.job);
 	/**
 	 * Cancel and resume act on a job the printer has: from the end of the transfer (the data
-	 * holds the link until then), and still after a stop while printing, say a timeout, unless
-	 * the job ended cancelled.
+	 * holds the link until then), and still after the app stopped (an error report, a timeout),
+	 * until the printer says the job has ended.
 	 */
 	const showJobActions = $derived(
 		job.jobId !== undefined &&
-			(job.phase === 'printing' ||
-				(job.phase === 'error' && job.failedIn === 'printing' && !/cancel/i.test(job.jobState ?? '')))
+			(job.phase === 'printing' || job.phase === 'error') &&
+			!isEndedJobState(job.jobState)
 	);
 	const jobActionError = $derived(
 		jobActions.some((action) => action.id === printer.settingError?.id) ? printer.settingError : null

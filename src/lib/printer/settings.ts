@@ -78,8 +78,8 @@ export interface SettingEntry {
 	 */
 	needsIdle?: boolean;
 	/**
-	 * For an action on one print job (cancel): the value is that job's id, a positive integer,
-	 * and anything else is refused before it is sent.
+	 * For an action on one print job (cancel): the value is that job's id (`isJobId`, the same
+	 * rule as for printing), and anything else is refused before it is sent.
 	 */
 	needsJob?: boolean;
 	/**
@@ -329,6 +329,11 @@ export function parseSettingValues(
 	return values;
 }
 
+/** A print job id as the printer gives it: an unsigned 32-bit integer (0 included). */
+export function isJobId(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 function isValidValue(entry: SettingEntry, value: SettingValue): boolean {
 	switch (entry.kind) {
 		case 'toggle':
@@ -342,7 +347,7 @@ function isValidValue(entry: SettingEntry, value: SettingValue): boolean {
 				(!entry.range || (value >= entry.range.min && value <= entry.range.max))
 			);
 		case 'action':
-			return !entry.needsJob || (typeof value === 'number' && Number.isInteger(value) && value > 0);
+			return !entry.needsJob || isJobId(value);
 		case 'info':
 			return false;
 	}

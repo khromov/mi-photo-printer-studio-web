@@ -169,9 +169,10 @@ describe('settings registry', () => {
 		expect(cancel.write?.method).toBe('cancel_job');
 		expect(cancel.write?.params(7)).toEqual([7]);
 		expect(isSettingEnabled(cancel)).toBe(true);
-		// Only a real job id goes out.
+		// Only a real job id goes out: the same rule as for printing, 0 included.
 		expect(() => assertWritable(cancel, cancel.id, 7)).not.toThrow();
-		for (const bad of [null, 0, -3, 2.5, '7', false]) {
+		expect(() => assertWritable(cancel, cancel.id, 0)).not.toThrow();
+		for (const bad of [null, -3, 2.5, '7', false, 2 ** 32]) {
 			expect(() => assertWritable(cancel, cancel.id, bad)).toThrowError(
 				expect.objectContaining({ code: 'forbidden' })
 			);

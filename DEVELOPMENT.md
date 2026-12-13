@@ -124,7 +124,9 @@ Verified on real hardware with a Python script, ported in
 - `job_info [job_id]` every 2 s until `finished` / `canceled` / `aborted` (3 min timeout).
   Out of paper shows as `pending` (seen on a 1S: yellow light, `print_time` 0, after a clean
   transfer; `mixed_status` and `big_data` had said nothing beforehand). The printer then
-  waits for `resume_printer {}`, so the 3 minutes do not run while the job is `pending`.
+  waits for `resume_printer {}`, so the 3 minutes do not run while the job is `pending`, up to
+  15 more minutes in all (`maxPendingMs`); then the app stops waiting and says to load paper
+  and press Resume or Cancel.
 
 WebUSB specifics: `open()`, `selectConfiguration(1)` only if no configuration is active,
 `claimInterface(2)`. `transferIn` cannot time out or be cancelled, so one reader loop
@@ -154,8 +156,11 @@ Three layers, each tested:
 
 When something goes wrong the app stops and reports where. It never sends a cancel or a
 resume on its own to "recover": those are the **Cancel** and **Resume** buttons under a
-print, there once the printer has the whole photo (the transfer holds the link until then)
-and still after a stop while printing, unless the job ended cancelled.
+print. They are there once the printer has the whole photo (the transfer holds the link until
+then), and still after the app stopped with the job on the printer (an error report, a
+timeout), until the printer reports the job finished, cancelled or aborted. A refusal of
+either (`event.rpt_err`) is that button's answer and is shown under it; it is not taken as
+the job's error.
 
 Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
 and both Bluetooth transports have their own floor, which the bridge applies again:
@@ -523,8 +528,8 @@ last column spill out of the panel.) Each entry has a `status`:
   **Cancel** and **Resume** sit under a print (see Safety rules). In the firmware,
   `cancel_job [id]` cancels that job, and `resume_printer {}` only sets the engine's
   "continue" flag (`/PrinterEngStatus/PrintingStatus/Continue`) and answers `OK`. Cancel
-  refuses anything but a real job id (`needsJob`). A cancelled job is reported as "The print
-  was cancelled."
+  refuses anything but a job id (`needsJob`, the same rule as for printing: an unsigned 32-bit
+  integer). A cancelled job is reported as "The print was cancelled."
 
 - `unverified`: the exact call is known from the official 1S plugin but not confirmed. The
   protocol layer throws before anything is sent. Only one entry is left, with no UI (the UI
