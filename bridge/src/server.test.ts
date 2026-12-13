@@ -254,17 +254,24 @@ describe('a session', () => {
 	it('does not open a printer for a page that left while the paired list was read', async () => {
 		const platform = fakePlatform();
 		const list = platform.listPaired;
+		// The listing finishes only once the page is gone, however slow the machine.
+		let listed!: () => void;
+		const gate = new Promise<void>((resolve) => (listed = resolve));
+		let listing = false;
 		platform.listPaired = async () => {
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			listing = true;
+			await gate;
 			return list();
 		};
 		const { port } = await start(platform);
 		const client = openClient(port);
 		await client.next('hello');
 		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await vi.waitFor(() => expect(listing).toBe(true));
 		client.ws.close();
-		await new Promise((resolve) => setTimeout(resolve, 100));
+		await client.closed; // the bridge answered the close: it knows the page left
+		listed();
+		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(platform.opens).toEqual([]);
 	});
 
@@ -272,9 +279,12 @@ describe('a session', () => {
 		const platform = fakePlatform();
 		const open = platform.open;
 		let opening = false;
+		// The first open finishes only when the test says so, however slow the machine.
+		let opened!: () => void;
+		const gate = new Promise<void>((resolve) => (opened = resolve));
 		platform.open = async (...args) => {
 			opening = true;
-			await new Promise((resolve) => setTimeout(resolve, 60));
+			await gate;
 			return open(...args);
 		};
 		const { port } = await start(platform);
@@ -288,6 +298,7 @@ describe('a session', () => {
 		const second = openClient(port);
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect((await second.next('error')).message).toMatch(/already in use/);
+		opened();
 		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true));
 
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
