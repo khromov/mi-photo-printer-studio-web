@@ -148,7 +148,7 @@
 			</div>
 		{/if}
 
-		{#if printer.bridgeSupported || printer.directBluetooth}
+		{#if printer.bluetoothOffered}
 			<form
 				class="bluetooth"
 				onsubmit={(event) => {
