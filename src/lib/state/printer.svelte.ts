@@ -119,9 +119,6 @@ function oncePerRun(browser: string): string {
 	);
 }
 
-const NOT_ADDED_FOR_DIRECT =
-	"This printer hasn't been added to the Mi Home app, which a direct Bluetooth connection on a Mac needs.";
-
 /** What the Mac's direct route is doing; it can take a while, so the panel says so. */
 const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 	opening: 'Opening the Bluetooth connection. On a Mac this can take about 15 seconds.',
@@ -411,7 +408,8 @@ export class Printer {
 	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
 	 * its service lookup lands on the printer's Apple accessory channel), first try the
 	 * printer's serial port directly; no address is needed for that. On a Mac in Chrome or Edge,
-	 * first try that Apple accessory channel instead, through iAP2 (`#connectAccessory`). If the
+	 * first try that Apple accessory channel instead, through iAP2, on the legacy path with the
+	 * address the printer names there (`#connectAccessory`). If the
 	 * chooser is closed without a port, the port does not open, or the printer does not answer
 	 * through it, fall back to the Pocket Print bridge on this computer, which finds the printer
 	 * from its pairing. `bridgeHelp` asks the user to start the bridge only when it was needed
@@ -539,9 +537,12 @@ export class Printer {
 	/**
 	 * The direct route on a Mac in Chromium: iAP2 on the printer's Apple accessory channel
 	 * (Iap2Transport), through the port this site was already allowed or the one picked in the
-	 * chooser, then the plaintext probe as on every route. Plaintext only: a printer not added to
-	 * Mi Home (-8201), and anything else that fails here, is left to the bridge, which has the
-	 * address for the legacy path; the outcome says why, for the log and the user.
+	 * chooser, then the legacy path from the first frame, keyed from the Bluetooth address the
+	 * printer names in its iAP2 identification. No plaintext probe: the printer fixes the link's
+	 * mode with its first frame, and a second link would need a browser restart here, while
+	 * legacy works on every 1S, added to Mi Home or not. Anything that fails (no address in the
+	 * identification, a refusal, no answer) is left to the bridge; the outcome says why, for the
+	 * log and the user.
 	 *
 	 * macOS lets Chrome open the port once per run: once this page has opened it, it is not
 	 * tried again (closing it, on a failure here or on Disconnect, spends it), and the bridge
@@ -609,37 +610,26 @@ export class Printer {
 		// reported as this route's (with the restart hint).
 		this.#accessoryPort = port;
 		this.bluetoothRoute = 'direct';
-		this.bluetoothPath = 'plain';
+		this.bluetoothPath = 'legacy';
 		try {
-			await this.#attach(transport, iap2WireFormat(), (client) => this.#probeAccessory(client));
+			// mixed_status first, as on the legacy path elsewhere; a -8201 here means the key or the
+			// request was refused, which the bridge may still get past.
+			await this.#attach(transport, iap2WireFormat(transport.address));
 		} catch (error) {
 			// #attach closed the transport, and with it the port.
 			this.#accessoryPort = null;
 			this.bluetoothRoute = null;
 			this.bluetoothPath = null;
-			if (isNotActivatedRefusal(error)) {
-				return this.#accessoryFailed(NOT_ADDED_FOR_DIRECT, {
-					notice: `Connected through the Pocket Print bridge. ${NOT_ADDED_FOR_DIRECT}`,
-					triedPort: true
-				});
-			}
 			return this.#accessoryFailed(describeConnectFailure(error, 'bluetooth'), { triedPort: true });
 		}
-		this.#note("connected over Bluetooth directly (Web Serial, iAP2 on the printer's accessory channel, plaintext)");
-		this.#rememberReportedMac();
+		this.#note(
+			"connected over Bluetooth directly (Web Serial, iAP2 on the printer's accessory channel, legacy path, " +
+				'with the address from its identification)'
+		);
+		// The address worked: remember it, as the other routes do.
+		this.bluetoothMac = transport.address;
+		saveMac(transport.address);
 		return { kind: 'connected' };
-	}
-
-	/** The plaintext probe on the Mac's direct route: a refusal goes to the bridge, not to legacy. */
-	async #probeAccessory(client: PrinterClient): Promise<DeviceInfo> {
-		try {
-			return await client.getDeviceInfo();
-		} catch (error) {
-			if (isNotActivatedRefusal(error)) {
-				this.#note('the printer refused plaintext (-8201): it is not added to the Mi Home app; the bridge takes the legacy path');
-			}
-			throw error;
-		}
 	}
 
 	#accessorySpent(): AccessoryOutcome {

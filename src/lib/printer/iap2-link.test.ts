@@ -8,7 +8,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { IAP2 } from './config';
 import { isPrinterError } from './errors';
-import { buildPlainJsonFrame, parseFrames } from './hannto';
+import { buildLegacyJsonFrame, buildPlainJsonFrame, deriveLegacyKey, parseFrames } from './hannto';
 import {
 	LINK_CONTROL,
 	MESSAGE,
@@ -22,7 +22,14 @@ import {
 } from './iap2';
 import { Iap2Control } from './iap2-control';
 import { Iap2Error, Iap2Link, type Iap2LinkTiming } from './iap2-link';
-import { ACCESSORY_LINK_PARAMS, ACCESSORY_PROTOCOL_ID, FakeAccessory, type FakeAccessoryOptions } from './test-utils';
+import {
+	ACCESSORY_LINK_PARAMS,
+	ACCESSORY_PROTOCOL_ID,
+	FakeAccessory,
+	PARSE_ERROR_EVENT,
+	TEST_BLUETOOTH_MAC,
+	type FakeAccessoryOptions
+} from './test-utils';
 
 const FAST_LINK: Iap2LinkTiming = { detectMs: 80, synMs: 80, synAckMs: 80, retransmitMs: 30, maxRetransmissions: 3 };
 const FAST_CONTROL = { controlReplyMs: 150, settleMs: 1 };
@@ -367,6 +374,33 @@ describe('receiving', () => {
 		});
 		await expect(broken.handshake()).rejects.toMatchObject({ message: expect.stringMatching(/port gone/) });
 	});
+});
+
+describe('the mode lock goes with the link, not the External Accessory session (as live)', () => {
+	const json = (id: number) => `{"method":"mixed_status","params":{},"id":${id}}`;
+	const legacy = (id: number) => buildLegacyJsonFrame(json(id), deriveLegacyKey(TEST_BLUETOOTH_MAC), id);
+	const plain = (id: number) => buildPlainJsonFrame(json(id), id);
+
+	for (const [first, then, name] of [
+		[plain, legacy, 'plaintext first, then legacy'],
+		[legacy, plain, 'legacy first, then plaintext']
+	] as const) {
+		it(`${name} in a restarted session: refused with -8201`, async () => {
+			const { accessory, link, control } = await ready();
+			const replies: Uint8Array[] = [];
+			link.onSession(EA, (payload) => replies.push(parseEaPayload(payload).data));
+			await link.sendMessage(EA, [ea(first(1))]);
+			await control.stopSession(IAP2.eaSessionId);
+			await control.startSession(ACCESSORY_PROTOCOL_ID, IAP2.eaSessionId);
+			await link.sendMessage(EA, [ea(then(2))]);
+			await tick(20);
+			const answers = parseFrames(Uint8Array.from(replies.flatMap((data) => [...data])));
+			expect(answers).toHaveLength(2);
+			expect(new TextDecoder().decode(answers[1].body)).toBe(JSON.stringify(PARSE_ERROR_EVENT));
+			expect(accessory.printer.commands).toHaveLength(1);
+			expect(accessory.eaStops).toBe(1);
+		});
+	}
 });
 
 describe('the floor under every packet', () => {

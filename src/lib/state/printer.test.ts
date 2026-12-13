@@ -644,11 +644,19 @@ function macChrome(browserName = 'Chrome') {
 	return printer;
 }
 
-/** Every iAP2 open is a link to the test printer, added to Mi Home unless told otherwise. */
-function accessoryLinks(options: FakePrinterOptions = {}) {
+/** What Iap2Transport.open gives: a link to the test printer, with the address it named. */
+function accessoryLink(options: FakePrinterOptions = {}, address = TEST_BLUETOOTH_MAC) {
+	return Object.assign(fakePrinter({ activated: true, ...options }), { address });
+}
+
+/**
+ * Every iAP2 open is a link to the test printer (added to Mi Home unless told otherwise), which
+ * names `address` in its identification (its own, unless told otherwise).
+ */
+function accessoryLinks(options: FakePrinterOptions = {}, address = TEST_BLUETOOTH_MAC) {
 	const links: FakePrinter[] = [];
 	iap2.open.mockImplementation(async () => {
-		const printer = fakePrinter({ activated: true, ...options });
+		const printer = accessoryLink(options, address);
 		links.push(printer);
 		return printer;
 	});
@@ -658,7 +666,8 @@ function accessoryLinks(options: FakePrinterOptions = {}) {
 const logged = (printer: InstanceType<typeof Printer>, pattern: RegExp) => printer.log.some((entry) => pattern.test(entry.text));
 
 describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () => {
-	it('connects directly in plaintext, without the bridge, and prints with print_job channel 16', async () => {
+	it('connects directly on the legacy path, with the address the printer named, without the bridge; prints with channel 16', async () => {
+		const stored = rememberedStorage();
 		current = macChrome();
 		const port = serialPort();
 		serial.request.mockResolvedValue(port);
@@ -669,12 +678,18 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		expect(bridge.connect).not.toHaveBeenCalled();
 		expect(current.connection).toBe('connected');
 		expect(current.bluetoothRoute).toBe('direct');
-		expect(current.bluetoothPath).toBe('plain');
+		expect(current.bluetoothPath).toBe('legacy');
 		expect(current.status).toEqual(SAMPLE_STATUS);
+		expect(current.info?.mac).toBe(TEST_BLUETOOTH_MAC);
 		expect(current.connectStep).toBeNull();
 		expect(current.notice).toBeNull();
-		expect(encryptions(links[0]).every((type) => type === ENCRYPTION.none)).toBe(true);
-		expect(logged(current, /connected over Bluetooth directly \(Web Serial, iAP2/)).toBe(true);
+		// Legacy from the very first frame, which is mixed_status: no plaintext probe.
+		expect(encryptions(links[0]).every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(links[0].commands[0].method).toBe('mixed_status');
+		expect(logged(current, /connected over Bluetooth directly \(Web Serial, iAP2 .*legacy path/)).toBe(true);
+		// The address worked: remembered, as on the other routes.
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
 
 		await current.print(async () => jpeg(3000));
 		expect(current.job.phase).toBe('finished');
@@ -702,7 +717,7 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 			seen.push(current?.connectStep ?? null);
 			options.onStep('linking');
 			seen.push(current?.connectStep ?? null);
-			return fakePrinter({ activated: true });
+			return accessoryLink();
 		});
 		await current.connectBluetooth();
 		expect(seen).toEqual([
@@ -727,26 +742,55 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: .*picked the printer in the list.* Trying the bridge\./)).toBe(true);
 	});
 
-	it('not added to Mi Home (-8201): closes the direct link and connects through the bridge, legacy, saying why', async () => {
+	it('a printer never added to Mi Home connects directly all the same, nothing typed', async () => {
 		current = macChrome();
 		const links = accessoryLinks({ activated: false });
-		const session = runningBridge();
 		await current.connectBluetooth();
-		expect(links).toHaveLength(1);
-		expect(links[0].closed).toBe(true);
-		// Only the one plaintext probe went over iAP2; legacy is never tried there.
-		expect(encryptions(links[0])).toEqual([ENCRYPTION.none]);
+		expect(bridge.connect).not.toHaveBeenCalled();
 		expect(current.connection).toBe('connected');
-		expect(current.bluetoothRoute).toBe('bridge');
+		expect(current.bluetoothRoute).toBe('direct');
 		expect(current.bluetoothPath).toBe('legacy');
-		expect(session.open).toHaveBeenCalledWith(TEST_BLUETOOTH_MAC);
-		expect(current.notice).toMatch(/^Connected through the Pocket Print bridge\. .*Mi Home app, which a direct Bluetooth connection on a Mac needs\./);
-		expect(logged(current, /refused plaintext \(-8201\).*the bridge takes the legacy path/)).toBe(true);
+		expect(current.addressNeeded).toBe(false);
+		expect(encryptions(links[0]).every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
 	});
 
-	it('a probe that gets no answer: the bridge', async () => {
+	it('a refusal on the direct route (here a wrong address, so a wrong key): the bridge, saying why', async () => {
 		current = macChrome();
-		const links = accessoryLinks({ silentMethods: ['get_prop'] });
+		const links = accessoryLinks({}, OTHER_MAC);
+		runningBridge([PAIRED], { printer: { activated: true } });
+		await current.connectBluetooth();
+		expect(links[0].closed).toBe(true);
+		// One request, refused; plaintext is never tried on this route.
+		expect(encryptions(links[0])).toEqual([ENCRYPTION.legacyRc4]);
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: The printer rejected mixed_status: .*-8201.*Trying the bridge/)).toBe(true);
+	});
+
+	it('no usable address in the printer\'s identification: the bridge, saying why', async () => {
+		current = macChrome();
+		serial.granted = serialPort();
+		iap2.open.mockRejectedValue(
+			new Iap2Error(
+				'setup',
+				'transport',
+				'The printer did not name a usable Bluetooth address on its accessory link (no Bluetooth address in the transport component), which the direct connection needs. Nothing was printed.'
+			)
+		);
+		runningBridge();
+		await current.connectBluetooth();
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: The printer did not name a usable Bluetooth address/)).toBe(true);
+		// The port was opened: not tried again this run.
+		await current.disconnect();
+		runningBridge();
+		await current.connectBluetooth();
+		expect(iap2.open).toHaveBeenCalledTimes(1);
+	});
+
+	it('a printer that does not answer: the bridge', async () => {
+		current = macChrome();
+		const links = accessoryLinks({ silentMethods: ['mixed_status'] });
 		runningBridge([PAIRED], { printer: { activated: true } });
 		await current.connectBluetooth();
 		expect(links[0].closed).toBe(true);
@@ -990,7 +1034,7 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		const seen: unknown[] = [];
 		const links = accessoryLinks();
 		iap2.open.mockImplementation(async () => {
-			const printer = fakePrinter({ activated: true });
+			const printer = accessoryLink();
 			const send = printer.send.bind(printer);
 			printer.send = async (data) => {
 				seen.push(current?.bluetoothRoute);
@@ -1003,9 +1047,9 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		expect(seen[0]).toBe('direct');
 		await current.disconnect();
 
-		// A probe that fails: nothing of the direct route is left once the bridge has connected.
+		// A connection that fails: nothing of the direct route is left once the bridge has connected.
 		current = macChrome();
-		accessoryLinks({ silentMethods: ['get_prop'] });
+		accessoryLinks({ silentMethods: ['mixed_status'] });
 		runningBridge([PAIRED], { printer: { activated: true } });
 		await current.connectBluetooth();
 		expect(current.bluetoothRoute).toBe('bridge');

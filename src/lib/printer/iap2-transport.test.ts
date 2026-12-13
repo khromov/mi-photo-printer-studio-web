@@ -1,13 +1,14 @@
 /**
- * The iAP2 route end to end, offline: PrinterClient → plaintext wire → Iap2Transport → a mock
- * Web Serial port → the fake accessory → the fake printer behind it, and back. Covers the open
- * retry, the timeouts that send the app to the bridge, a full print (channel 16, one frame per
- * message, frame sequence numbers, pacing), the printer's quirks (two frames in one packet, a
- * request too soon after an ACK, choking on fast file frames), the floor and closing.
+ * The iAP2 route end to end, offline: PrinterClient → legacy wire (keyed from the address the
+ * printer names in its identification) → Iap2Transport → a mock Web Serial port → the fake
+ * accessory → the fake printer behind it, and back. Covers the open retry, the failures that
+ * send the app to the bridge (no iAP2, no usable address), a full legacy print (channel 16, one
+ * 918-byte frame per packet, frame numbering, pacing), the printer's quirks (two frames in one
+ * packet, a request too soon after an ACK, choking on fast file frames), the floor and closing.
  */
 import { describe, expect, it } from 'vitest';
 import { isNotActivatedRefusal } from './bluetooth';
-import { IAP2 } from './config';
+import { BLUETOOTH, IAP2 } from './config';
 import { isPrinterError } from './errors';
 import { CHANNEL, ENCRYPTION, buildLegacyJsonFrame, buildPlainJsonFrame, deriveLegacyKey } from './hannto';
 import { Iap2Transport, iap2WireFormat, type Iap2Timing } from './iap2-transport';
@@ -32,6 +33,10 @@ const FAST_IAP2: Partial<Iap2Timing> = {
 };
 const FAST_CLIENT = { rpcMs: 500, jobInfoMs: 500, pollIntervalMs: 5, ackSettleMs: 5 };
 
+const KEY = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+/** A legacy request as the app's wire builds it for the test printer. */
+const legacyStatus = (id: number) => buildLegacyJsonFrame(`{"method":"mixed_status","params":{},"id":${id}}`, KEY, id);
+
 function jpeg(size: number): Uint8Array {
 	const data = Uint8Array.from({ length: size }, (_, i) => (i * 31 + 7) & 0xff);
 	data.set([0xff, 0xd8, 0xff, 0xe0]);
@@ -53,8 +58,9 @@ async function open(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2
 async function connect(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2Timing> = {}) {
 	const opened = await open(options, timing);
 	const client = new PrinterClient(opened.transport, {
-		wire: iap2WireFormat(),
+		wire: iap2WireFormat(opened.transport.address),
 		timing: FAST_CLIENT,
+		firstId: 1,
 		log: (entry) => opened.log.push(entry.text)
 	});
 	return { ...opened, client };
@@ -69,14 +75,32 @@ async function openError(options: FakeAccessoryPortOptions, timing: Partial<Iap2
 }
 
 describe('opening the iAP2 route', () => {
-	it('opens the port, sets up iAP2 and the External Accessory session, and sends no Hannto frame', async () => {
-		const { accessory, calls, steps, transport } = await open();
+	it('opens the port, sets up iAP2 and the External Accessory session, takes the address the printer names, and sends no Hannto frame', async () => {
+		const { accessory, calls, log, steps, transport } = await open();
 		expect(calls.opens).toBe(1);
 		expect(steps).toEqual(['linking']);
 		expect(accessory.ea).toEqual({ protocolId: 5, sessionId: IAP2.eaSessionId });
+		expect(transport.address).toBe(TEST_BLUETOOTH_MAC);
 		expect(accessory.frames).toEqual([]);
 		expect(accessory.violations).toEqual([]);
+		// The address itself is never logged.
+		expect(log.some((line) => /names the printer's Bluetooth address/.test(line))).toBe(true);
+		expect(log.join('\n')).not.toContain(TEST_BLUETOOTH_MAC);
 		await transport.close();
+	});
+
+	it.each([
+		['no address', null, /no Bluetooth address in the transport component/],
+		['a 5-byte address', Uint8Array.of(0xda, 0x7e, 0x3c, 0x95, 0xb1), /a Bluetooth address of 5 bytes, not 6/],
+		['an address of zeros', new Uint8Array(6), /all zeros or all ones/]
+	])('identification with %s: stage "setup", no session started, port closed', async (_case, bluetoothAddress, reason) => {
+		const { accessories, calls, error } = await openError({ accessory: { bluetoothAddress } });
+		expect(error).toMatchObject({ stage: 'setup', code: 'transport', portOpened: true });
+		expect((error as Error).message).toMatch(reason);
+		expect((error as Error).message).toMatch(/did not name a usable Bluetooth address on its accessory link/);
+		expect(accessories[0].ea).toBeNull();
+		expect(accessories[0].frames).toEqual([]);
+		expect(calls.closes).toBe(1);
 	});
 
 	it('tries a failed first open once more at once, as macOS needs', async () => {
@@ -118,11 +142,12 @@ describe('opening the iAP2 route', () => {
 });
 
 describe('printing over iAP2', () => {
-	it('prints in plaintext: print_job channel 16, one frame per message, the sequence running on, the image intact', async () => {
+	it('prints on the legacy path: print_job channel 16, one 918-byte frame per packet, the frames numbered, the image intact', async () => {
 		const { accessory, client, log, transport } = await connect({}, { fileFrameIntervalMs: 15 });
-		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
+		// Legacy from the first frame: status first, as the app's connect does.
 		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
-		const image = jpeg(988 * 5 + 100);
+		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
+		const image = jpeg(892 * 5 + 100);
 		const result = await client.print(image);
 		expect(result).toMatchObject({ jobState: 'finished', chunks: 6 });
 
@@ -135,22 +160,45 @@ describe('printing over iAP2', () => {
 		expect(IAP2.printJobChannel).toBe(16);
 		expect(printer.receivedImage).toEqual(image);
 
-		// Every frame plaintext, numbered 1, 2, 3, … across JSON and file frames alike.
+		// Every frame legacy (type 2, arc_msg_sn 0): commands numbered 1, 2, 3, …; file frames by
+		// package number, split, each body RC4(job id + 892 bytes): a 918-byte frame.
 		const frames = accessory.frames.map(({ frame }) => frame);
-		expect(frames.every((frame) => frame.encryption === ENCRYPTION.none)).toBe(true);
-		expect(frames.map((frame) => frame.msgSn)).toEqual(frames.map((_, i) => i + 1));
-		expect(frames.every((frame) => frame.arcMsgSn === frame.msgSn)).toBe(true);
-
-		// One frame per message: requests in one packet, 1,014-byte file frames in two.
+		expect(frames.every((frame) => frame.encryption === ENCRYPTION.legacyRc4 && frame.arcMsgSn === 0)).toBe(true);
+		const commands = frames.filter((frame) => frame.channel === CHANNEL.json);
+		expect(commands.map((frame) => frame.msgSn)).toEqual(commands.map((_, i) => i + 1));
 		const files = accessory.frames.filter(({ frame }) => frame.channel === CHANNEL.file);
-		expect(files.map(({ packets }) => packets)).toEqual([2, 2, 2, 2, 2, 1]);
-		expect(accessory.frames.filter(({ frame }) => frame.channel === CHANNEL.json).every(({ packets }) => packets === 1)).toBe(true);
+		expect(files.map(({ frame }) => frame.packageNumber)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(files.map(({ frame }) => frame.msgSn)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(files.every(({ frame }) => frame.split && frame.packageTotal === 6)).toBe(true);
+		expect(files.map(({ frame }) => frame.raw.length)).toEqual([918, 918, 918, 918, 918, 22 + 4 + 100]);
+		expect(BLUETOOTH.legacyFileChunkSize).toBe(892);
+
+		// One frame per message, and on this path every frame fits one packet.
+		expect(accessory.frames.every(({ packets }) => packets === 1)).toBe(true);
+		const eaPackets = accessory.hostDataPackets.filter((packet) => packet.session === 12);
+		expect(eaPackets).toHaveLength(frames.length);
+		expect(Math.max(...eaPackets.map((packet) => packet.raw.length))).toBe(918 + 2 + 10);
 		// File frames at least the pacing interval apart.
 		for (let i = 1; i < files.length; i++) expect(files[i].at - files[i - 1].at).toBeGreaterThanOrEqual(14);
 
 		expect(accessory.ignoredFrames).toEqual([]);
 		expect(accessory.violations).toEqual([]);
-		expect(log.some((line) => /iap2: 6 file frames in .* \(11 packets, 0 resent/.test(line))).toBe(true);
+		expect(log.some((line) => /iap2: 6 file frames in .* \(6 packets, 0 resent/.test(line))).toBe(true);
+		await transport.close();
+	});
+
+	it('works the same for a printer that was never added to Mi Home', async () => {
+		const { accessory, client, transport } = await connect({ accessory: { printer: { activated: false } } });
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		await expect(client.print(jpeg(892 * 2))).resolves.toMatchObject({ jobState: 'finished' });
+		expect(accessory.printer.receivedImage).toHaveLength(892 * 2);
+		await transport.close();
+	});
+
+	it('a wrong address in the identification: the printer refuses the first request (-8201)', async () => {
+		const { client, transport } = await connect({ accessory: { bluetoothAddress: Uint8Array.of(0x02, 0x11, 0x22, 0x33, 0x44, 0x55) } });
+		const error = await client.getStatus().catch((caught: unknown) => caught);
+		expect(isNotActivatedRefusal(error)).toBe(true);
 		await transport.close();
 	});
 
@@ -161,9 +209,7 @@ describe('printing over iAP2', () => {
 			(chunk) => received.push(chunk),
 			() => {}
 		);
-		const a = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
-		const b = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":2}', 2);
-		await transport.send(Uint8Array.from([...a, ...b]));
+		await transport.send(Uint8Array.from([...legacyStatus(1), ...legacyStatus(2)]));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(accessory.frames.map(({ frame }) => frame.msgSn)).toEqual([1, 2]);
 		expect(accessory.ignoredFrames).toEqual([]);
@@ -189,7 +235,7 @@ describe('printing over iAP2', () => {
 	it('paces file frames so a printer that chokes on fast ones prints', async () => {
 		const choke = { minIntervalMs: 15, afterFrames: 2 };
 		const { accessory, client, transport } = await connect({ accessory: { choke } }, { fileFrameIntervalMs: 25 });
-		await expect(client.print(jpeg(988 * 6))).resolves.toMatchObject({ jobState: 'finished' });
+		await expect(client.print(jpeg(892 * 6))).resolves.toMatchObject({ jobState: 'finished' });
 		expect(accessory.choked).toBe(false);
 		await transport.close();
 	});
@@ -198,7 +244,7 @@ describe('printing over iAP2', () => {
 		const choke = { minIntervalMs: 15, afterFrames: 2 };
 		const { accessory, calls, client, log } = await connect({ accessory: { choke } }, { fileFrameIntervalMs: 0 });
 		const closed = new Promise<Error | undefined>((resolve) => (client.onClose = resolve));
-		const error = await client.print(jpeg(988 * 6)).catch((caught: unknown) => caught);
+		const error = await client.print(jpeg(892 * 6)).catch((caught: unknown) => caught);
 		expect(accessory.choked).toBe(true);
 		expect(isPrinterError(error)).toBe(true);
 		expect((await closed)?.message).toMatch(/stopped acknowledging/);
@@ -210,17 +256,17 @@ describe('printing over iAP2', () => {
 	});
 
 	it('slows down when the printer is slow to acknowledge a file frame, and speeds up again', async () => {
-		// Both packets of the first file frame: an ACK of the second also covers the first.
-		let slowPackets = 2;
-		const ackDelayMs = (packet: { payload: Uint8Array }) =>
-			slowPackets > 0 && (slowPackets < 2 || packet.payload.length > 900) ? (slowPackets--, 60) : 0;
+		// The first file frame (one packet on this path) is acknowledged slowly. Thresholds well
+		// apart, so a busy test machine cannot make a prompt acknowledgement look slow.
+		let slow = true;
+		const ackDelayMs = (packet: { payload: Uint8Array }) => (packet.payload.length > 900 && slow ? ((slow = false), 300) : 0);
 		const { client, log, transport } = await connect(
 			{ accessory: { ackDelayMs } },
-			{ retransmitMs: 500, fileFrameIntervalMs: 10, slowAckMs: 40, maxFileFrameIntervalMs: 100, speedUpAfterFrames: 2 }
+			{ retransmitMs: 1000, fileFrameIntervalMs: 10, slowAckMs: 150, maxFileFrameIntervalMs: 400, speedUpAfterFrames: 2 }
 		);
-		await client.print(jpeg(988 * 8));
-		expect(log.some((line) => /file frame 1\/8 acknowledged after \d+ ms; slowing to one file frame per 40 ms/.test(line))).toBe(true);
-		expect(log.some((line) => /keeps up again; one file frame per 20 ms/.test(line))).toBe(true);
+		await client.print(jpeg(892 * 12));
+		expect(log.some((line) => /file frame 1\/12 acknowledged after \d+ ms; slowing to one file frame per 150 ms/.test(line))).toBe(true);
+		expect(log.some((line) => /keeps up again; one file frame per 75 ms/.test(line))).toBe(true);
 		expect(transport.stats.intervalMs).toBe(10);
 		await transport.close();
 	});
@@ -232,10 +278,9 @@ describe('printing over iAP2', () => {
 			{ accessory: { drop } },
 			{ fileFrameIntervalMs: 5, slowAckMs: 200, maxFileFrameIntervalMs: 50 }
 		);
-		await client.print(jpeg(988 * 3));
+		await client.print(jpeg(892 * 3));
 		expect(accessory.dropped).toBe(1);
-		// The lost packet and the one after it (which came out of order) are both resent.
-		expect(log.some((line) => /file frame 1\/3 acknowledged after \d+ ms, 2 resend\(s\); slowing/.test(line))).toBe(true);
+		expect(log.some((line) => /file frame 1\/3 acknowledged after \d+ ms, 1 resend\(s\); slowing/.test(line))).toBe(true);
 		await transport.close();
 	});
 
@@ -245,12 +290,6 @@ describe('printing over iAP2', () => {
 		await transport.close();
 	});
 
-	it('a printer not added to Mi Home refuses the plaintext probe, readably (-8201)', async () => {
-		const { client, transport } = await connect({ accessory: { printer: { activated: false } } });
-		const error = await client.getDeviceInfo().catch((caught: unknown) => caught);
-		expect(isNotActivatedRefusal(error)).toBe(true);
-		await transport.close();
-	});
 });
 
 describe('the floor on the iAP2 route', () => {
@@ -260,8 +299,8 @@ describe('the floor on the iAP2 route', () => {
 			() => {},
 			() => {}
 		);
-		const first = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
-		const second = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":2}', 2);
+		const first = legacyStatus(1);
+		const second = legacyStatus(2);
 		const original = second.slice();
 		const sending = Promise.all([transport.send(first), transport.send(second)]);
 		// The second frame waits behind the first: overwrite the caller's buffer meanwhile.
@@ -273,12 +312,14 @@ describe('the floor on the iAP2 route', () => {
 		await transport.close();
 	});
 
-	it('refuses legacy frames and denylisted commands before anything is wrapped', async () => {
+	it('refuses plaintext frames, frames under another key and denylisted commands before anything is wrapped', async () => {
 		const { accessory, transport } = await open();
 		const before = accessory.hostPackets.length;
-		const legacy = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', deriveLegacyKey(TEST_BLUETOOTH_MAC), 1);
-		await expect(transport.send(legacy)).rejects.toMatchObject({ code: 'forbidden' });
-		const reset = buildPlainJsonFrame('{"method":"factory_reset","params":{},"id":1}', 1);
+		const plain = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
+		await expect(transport.send(plain)).rejects.toMatchObject({ code: 'forbidden' });
+		const otherKey = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":1}', deriveLegacyKey('02:11:22:33:44:55'), 1);
+		await expect(transport.send(otherKey)).rejects.toMatchObject({ code: 'forbidden' });
+		const reset = buildLegacyJsonFrame('{"method":"factory_reset","params":{},"id":1}', KEY, 1);
 		await expect(transport.send(reset)).rejects.toMatchObject({ code: 'forbidden' });
 		await expect(transport.send(Uint8Array.of(1, 2, 3))).rejects.toMatchObject({ code: 'forbidden' });
 		expect(accessory.hostPackets).toHaveLength(before);
@@ -298,9 +339,7 @@ describe('closing', () => {
 		expect(accessory.eaStops).toBe(1);
 		expect(calls.closes).toBe(1);
 		expect(closedWith).toBeUndefined();
-		await expect(transport.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1))).rejects.toMatchObject({
-			code: 'closed'
-		});
+		await expect(transport.send(legacyStatus(1))).rejects.toMatchObject({ code: 'closed' });
 		await transport.close();
 		expect(calls.closes).toBe(1);
 	});

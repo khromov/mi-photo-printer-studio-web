@@ -228,14 +228,16 @@ export const BLUETOOTH = {
 
 /**
  * The direct route on macOS (iap2*.ts): Chrome's Web Serial lands on the 1S's Apple accessory
- * channel (RFCOMM 22), where the page plays the iPhone's side of iAP2 and sends plaintext
- * Hannto frames inside an External Accessory session. Only for a printer added to Mi Home
- * (plaintext); anything else goes through the bridge.
+ * channel (RFCOMM 22), where the page plays the iPhone's side of iAP2 and sends legacy Hannto
+ * frames inside an External Accessory session, keyed from the Bluetooth address the printer
+ * names in its iAP2 identification: every 1S, added to Mi Home or not, nothing typed. Anything
+ * that does not work there goes through the bridge.
  *
  * The printer's External Accessory path is slower than its iAP2 link, and link-level ACKs do
  * not hold it back: file frames sent about 95 ms apart (~10.6 KB/s) were acknowledged at first,
  * then after about 70 frames the printer stopped acknowledging and dropped the channel (job
- * aborted, no sheet used), while 200 ms, 300 ms and about one second apart all printed fine.
+ * aborted, no sheet used), while 200 ms, 300 ms and about one second apart all printed fine
+ * (plaintext frames of 1,014 bytes, before the route went legacy-first).
  * So every Hannto frame goes in packets of its own, the next only after the previous one is
  * acknowledged plus `frameGapMs`, and file frames at most one per `fileFrameIntervalMs`.
  */
@@ -244,7 +246,10 @@ export const IAP2 = {
 	protocolName: 'com.hannto.mint',
 	/** The External Accessory session id this app starts (any u16; the device picks it). */
 	eaSessionId: 1,
-	/** `print_job` `channel` over iAP2: what the official plugin sends on iOS, i.e. over this path. */
+	/**
+	 * `print_job` `channel` over iAP2, whichever Hannto path carries it: what the official plugin
+	 * sends on iOS, i.e. over this route (16 printed fine here; 528 is for SPP, 2 for USB).
+	 */
 	printJobChannel: 16,
 	/** First packet sequence number of this side of the link (any byte; this one is proven). */
 	initialPsn: 0x2b,
@@ -271,11 +276,13 @@ export const IAP2 = {
 		 */
 		frameGapMs: 50,
 		/**
-		 * File frames start at least this far apart: one 988-byte frame per 250 ms, ~3.9 KB/s, a
-		 * 1040 × 1560 photo (209 frames) in about 52 s. Measured on a real 1S (macOS, Chrome): at
-		 * 300 ms and at 200 ms a photo printed fine with no resends, acknowledgements flat
-		 * through the transfer (40 ms and 47 ms on average); at ~95 ms the printer stopped
-		 * acknowledging after ~70 frames. 250 keeps a margin below the fastest proven rate.
+		 * File frames start at least this far apart. On the legacy path that is one 918-byte frame
+		 * (892 image bytes) per 250 ms, ~3.6 KB/s: a 205 KB 1040 × 1560 photo is 231 frames, about
+		 * 58 s. Measured on a real 1S (macOS, Chrome) with 988-byte plaintext frames: at 300 ms
+		 * (3.3 KB/s) and at 200 ms (4.9 KB/s) a photo printed fine with no resends,
+		 * acknowledgements flat through the transfer (40 ms and 47 ms on average); at ~95 ms
+		 * (10.6 KB/s) the printer stopped acknowledging after ~70 frames. 250 ms keeps the byte
+		 * rate inside the proven range, below the fastest.
 		 */
 		fileFrameIntervalMs: 250,
 		/**
