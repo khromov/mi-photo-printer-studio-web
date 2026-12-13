@@ -174,7 +174,9 @@ The reverse engineering behind both is in private research notes, not in this re
 | Legacy, read-only JSON | **verified live** (firmware 2.1.2_0015): `mixed_status` and `get_prop ["device_info"]`, on RFCOMM channels 1 and 2; also on a printer added to Mi Home |
 | Legacy, printing (`print_job` + file frames + `job_info`) | **verified live**: a photo printed on macOS through the bridge, with the values in `BLUETOOTH` in `config.ts` (from Hannto's SDK and the official plugin) |
 | Plaintext, read-only JSON and printing | **verified live** on a printer added to Mi Home (firmware 2.1.2_0015), from a Python script through the bridge's macOS RFCOMM helper: `mixed_status`, `get_prop ["device_info"]`, and a printed photo (209 frames in 3.8 s, about 55 s to print) |
-| The app's own plaintext flow (path detection, through the bridge or Web Serial) | not yet verified on hardware |
+| The app's own plaintext flow | **verified live** through the bridge 0.2.0 on macOS (Chrome): detected without an address, status, and a printed photo (318 frames) |
+| The app with a 0.1.x bridge | **verified live** on macOS: it stays on the legacy path and connects |
+| The app's plaintext flow over Web Serial (Android, Windows, Linux); falling back to legacy on -8201 | not yet tried on hardware (the test printer is added to Mi Home, so it never answers -8201) |
 | The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
 | Web Serial on macOS | **cannot work** with this printer, in Chrome or Firefox 162 (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
@@ -374,8 +376,9 @@ photos and no device identifiers.
   printing a browser-encoded 1040 × 1560 JPEG end to end. The protocol was first worked out with
   a Python script (626 × 939 and 1040 × 1560 both print). Over Bluetooth on the legacy path:
   status, device info and a printed photo through the bridge on macOS, and directly over Web
-  Serial in Chrome on Android. In plaintext, from a Python script: status, device info and a
-  printed photo.
+  Serial in Chrome on Android. In plaintext: status, device info and a printed photo from a
+  Python script, then the app's own flow through the bridge 0.2.0 on macOS (detected without
+  an address, a printed photo), and the app staying on legacy through a 0.1.x bridge.
 - Bluetooth, against the fake printer (added to Mi Home or not) and a mock Web Serial port: the
   codec vectors of both paths, fragmented / junk / truncated / bad-checksum input, NUL-ended
   replies, error events, wrong-address handling, the print flow's frames on both paths
@@ -387,5 +390,6 @@ photos and no device identifiers.
   plaintext, legacy on -8201 with a known address, asking for it otherwise, legacy only
   through a 0.1.x bridge).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
-  USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the app's own
-  plaintext flow, Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
+  USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
+  flow over Web Serial, the switch to legacy after -8201 (on a printer not added to Mi Home),
+  Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
