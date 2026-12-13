@@ -246,13 +246,36 @@ describe("the printer's Bluetooth address in its identification", () => {
 		expect(readBluetoothAddress([[0, text('Test printer')], transport(bytes)])).toEqual({ address: bytes });
 	});
 
+	it('looks at every group: a bad one first does not hide a good one; one that carries iAP2 wins', () => {
+		const other = Uint8Array.of(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+		const plainGroup = (address: Uint8Array) =>
+			[
+				17,
+				encodeParams([
+					[0, Uint8Array.of(0, 2)],
+					[1, text('Other')],
+					[3, address]
+				])
+			] as const;
+		expect(readBluetoothAddress([transport(new Uint8Array(6)), transport(bytes)])).toEqual({ address: bytes });
+		expect(readBluetoothAddress([transport(bytes.subarray(0, 5)), plainGroup(other)])).toEqual({ address: other });
+		// A component without sub-parameter 2 first, the one that carries iAP2 second: the second.
+		expect(readBluetoothAddress([plainGroup(other), transport(bytes)])).toEqual({ address: bytes });
+		expect(readBluetoothAddress([transport(bytes), plainGroup(other)])).toEqual({ address: bytes });
+	});
+
 	it('says why when it is missing or malformed', () => {
 		expect(readBluetoothAddress([[0, text('Test printer')]])).toEqual({ problem: 'no Bluetooth transport component in the identification' });
 		expect(readBluetoothAddress([transport()])).toEqual({ problem: 'no Bluetooth address in the transport component' });
 		expect(readBluetoothAddress([transport(bytes.subarray(0, 5))])).toEqual({ problem: 'a Bluetooth address of 5 bytes, not 6' });
 		expect(readBluetoothAddress([transport(text('DA:7E:3C:95:B1:46'))])).toMatchObject({ problem: expect.stringMatching(/18 bytes, not 6/) });
 		expect(readBluetoothAddress([transport(new Uint8Array(6))])).toEqual({ problem: 'a Bluetooth address that is all zeros or all ones' });
-		expect(readBluetoothAddress([[17, Uint8Array.of(0, 9, 0, 3, 1)]])).toEqual({ problem: 'no Bluetooth address in the transport component' });
+		expect(readBluetoothAddress([transport(new Uint8Array(6).fill(0xff))])).toEqual({ problem: 'a Bluetooth address that is all zeros or all ones' });
+		expect(readBluetoothAddress([transport(new Uint8Array(0))])).toEqual({ problem: 'a Bluetooth address of 0 bytes, not 6' });
+		expect(readBluetoothAddress([transport(new Uint8Array(0)), transport(new Uint8Array(6))])).toEqual({
+			problem: 'a Bluetooth address of 0 bytes, not 6; a Bluetooth address that is all zeros or all ones'
+		});
+		expect(readBluetoothAddress([[17, Uint8Array.of(0, 9, 0, 3, 1)]])).toEqual({ problem: 'a transport component that cannot be read' });
 	});
 });
 

@@ -6,8 +6,9 @@
  * on macOS (DEVELOPMENT.md, Bluetooth). Inside that link the printer offers one External
  * Accessory protocol, `com.hannto.mint`, which carries the ordinary Hannto frames of hannto.ts.
  * So a page can print through it by playing the iPhone's part: the link layer below
- * (iap2-link.ts), a short control-session exchange (iap2-control.ts), then plaintext Hannto
- * frames in an External Accessory session (iap2-transport.ts).
+ * (iap2-link.ts), a short control-session exchange (iap2-control.ts), then Hannto frames in an
+ * External Accessory session (iap2-transport.ts): legacy frames keyed from the Bluetooth
+ * address the printer names in its identification (readBluetoothAddress below).
  *
  * Layouts follow JJTech0130's public iAP2 Wireshark dissector and link-handshake notes. The
  * parameter ids of StartExternalAccessoryProtocolSession (0 protocol, 1 session) were accepted
@@ -92,12 +93,13 @@ export const EA_PROTOCOL_ID = 0;
 export const EA_PROTOCOL_NAME = 1;
 
 /**
- * IdentificationInformation: the group describing the accessory's Bluetooth transport
- * component. On the 1S: 0 the component id (u16), 1 its name ("BT-Transport"), 2 empty, and 3
- * the printer's Bluetooth address, 6 raw bytes in display order (the first octet first), the
- * same as `mac` in its device_info.
+ * IdentificationInformation: a group describing one of the accessory's Bluetooth transport
+ * components. On the 1S: 0 the component id (u16), 1 its name ("BT-Transport"), 2 empty (its
+ * presence says the component carries iAP2), and 3 the printer's Bluetooth address, 6 raw bytes
+ * in display order (the first octet first), the same as `mac` in its device_info.
  */
 export const IDENTIFICATION_BLUETOOTH_TRANSPORT = 17;
+export const BLUETOOTH_TRANSPORT_SUPPORTS_IAP2 = 2;
 export const BLUETOOTH_TRANSPORT_ADDRESS = 3;
 
 /** The External Accessory session id in front of every EA payload. */
@@ -518,32 +520,50 @@ export function listExternalAccessoryProtocols(params: readonly Iap2Param[]): st
 	return names;
 }
 
+/** Why `address` (a transport component's sub-parameter 3) is not a usable address, or null. */
+function addressProblem(address: Uint8Array | undefined): string | null {
+	if (!address) return 'no Bluetooth address in the transport component';
+	if (address.length !== 6) return `a Bluetooth address of ${address.length} bytes, not 6`;
+	if (address.every((byte) => byte === 0) || address.every((byte) => byte === 0xff)) {
+		return 'a Bluetooth address that is all zeros or all ones';
+	}
+	return null;
+}
+
 /**
- * From IdentificationInformation's parameters: the accessory's Bluetooth address (group 17,
- * sub-parameter 3), as the 6 bytes in display order, or why it could not be read. The legacy
- * path's key is made from it (hannto.ts, deriveLegacyKey).
+ * From IdentificationInformation's parameters: the accessory's Bluetooth address (a group 17,
+ * sub-parameter 3), as the 6 bytes in display order, or why none could be read. Every group is
+ * looked at: one that says it carries iAP2 (sub-parameter 2) is preferred, any other usable one
+ * is taken next, and a problem is only reported when no group has a usable address (6 bytes,
+ * not all zeros or all ones). The legacy path's key is made from it (hannto.ts,
+ * deriveLegacyKey).
  */
 export function readBluetoothAddress(
 	params: readonly Iap2Param[]
 ): { address: Uint8Array<ArrayBuffer> } | { problem: string } {
 	const groups = params.filter(([id]) => id === IDENTIFICATION_BLUETOOTH_TRANSPORT);
 	if (groups.length === 0) return { problem: 'no Bluetooth transport component in the identification' };
+	let fallback: Uint8Array | null = null;
+	const problems: string[] = [];
 	for (const [, data] of groups) {
 		let group: Iap2Param[];
 		try {
 			group = parseParams(data);
 		} catch {
+			problems.push('a transport component that cannot be read');
 			continue;
 		}
 		const address = group.find(([sub]) => sub === BLUETOOTH_TRANSPORT_ADDRESS)?.[1];
-		if (!address) continue;
-		if (address.length !== 6) return { problem: `a Bluetooth address of ${address.length} bytes, not 6` };
-		if (address.every((byte) => byte === 0) || address.every((byte) => byte === 0xff)) {
-			return { problem: 'a Bluetooth address that is all zeros or all ones' };
+		const problem = addressProblem(address);
+		if (problem) {
+			problems.push(problem);
+			continue;
 		}
-		return { address: address.slice() };
+		if (group.some(([sub]) => sub === BLUETOOTH_TRANSPORT_SUPPORTS_IAP2)) return { address: (address as Uint8Array).slice() };
+		fallback ??= address as Uint8Array;
 	}
-	return { problem: 'no Bluetooth address in the transport component' };
+	if (fallback) return { address: fallback.slice() };
+	return { problem: [...new Set(problems)].join('; ') };
 }
 
 /** StartExternalAccessoryProtocolSession's parameters: protocol id u8 (0), session id u16 (1). */
