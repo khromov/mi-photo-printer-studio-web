@@ -132,6 +132,12 @@ const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 
 const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
 
+/**
+ * Right after the Mac's direct route tried the port, how often a refused bridge open is tried
+ * again. Each refusal took about 3.5 s live; one retry was not always enough.
+ */
+const BRIDGE_RETRIES_AFTER_DIRECT = 3;
+
 /** How the Mac's direct route ended. */
 type AccessoryOutcome =
 	| { kind: 'connected' }
@@ -139,8 +145,11 @@ type AccessoryOutcome =
 	| { kind: 'stopped' }
 	/** The port chooser was closed without a port. */
 	| { kind: 'chooser-closed' }
-	/** Why it did not work, and what to say if the bridge then connects. */
-	| { kind: 'failed'; reason: string; notice: string | null };
+	/**
+	 * Why it did not work; what to say if the bridge then connects (`notice`) or fails too
+	 * (`hint`); and whether the port was tried, which the bridge's first open may trip over.
+	 */
+	| { kind: 'failed'; reason: string; notice: string | null; hint: string | null; triedPort: boolean };
 
 const IDLE: JobView = { phase: 'idle', startedAt: 0, phaseSince: 0 };
 const ACTIVE: readonly JobPhase[] = ['preparing', 'checking', 'sending', 'printing'];
@@ -411,8 +420,8 @@ export class Printer {
 
 	async #connectBluetooth(): Promise<void> {
 		let directFailure: string | null = null;
-		/** What to say if the bridge connects after the Mac's direct route did not. */
-		let bridgeNotice: string | null = null;
+		/** After the Mac's direct route did not work: what to tell the user, and how to treat the bridge. */
+		let accessory: Extract<AccessoryOutcome, { kind: 'failed' }> | null = null;
 		if (this.directBluetooth) {
 			// Only the legacy path needs it, and only for a printer not added to Mi Home.
 			const mac = normalizeMac(this.bluetoothMac);
@@ -481,7 +490,7 @@ export class Printer {
 				return;
 			}
 			directFailure = outcome.reason;
-			bridgeNotice = outcome.notice;
+			accessory = outcome;
 		}
 
 		if (!this.bridgeSupported) {
@@ -490,8 +499,11 @@ export class Printer {
 			this.message = directFailure;
 			return;
 		}
-		await this.#connectThroughBridge(directFailure ? `Could not connect directly. ${directFailure}` : null);
-		if (bridgeNotice && this.connection === 'connected') this.notice = bridgeNotice;
+		await this.#connectThroughBridge(directFailure ? `Could not connect directly. ${directFailure}` : null, {
+			afterDirect: accessory?.triedPort ?? false,
+			hint: accessory?.hint ?? null
+		});
+		if (accessory?.notice && this.connection === 'connected') this.notice = accessory.notice;
 	}
 
 	/**
@@ -516,7 +528,7 @@ export class Printer {
 			port = granted ?? (await requestBluetoothPort());
 		} catch (error) {
 			if (error instanceof DOMException && error.name === 'NotFoundError') return { kind: 'chooser-closed' };
-			return this.#accessoryFailed(describe(error), null);
+			return this.#accessoryFailed(describe(error));
 		}
 		// A USB printer may have connected while the chooser was open. The port is not open yet.
 		if (this.connection !== 'disconnected') return { kind: 'stopped' };
@@ -541,16 +553,22 @@ export class Printer {
 				// Nothing iAP2 came back: most likely not the printer. Forget the port, so the next
 				// try shows the list again.
 				void port.forget?.().catch(() => {});
-				return this.#accessoryFailed(`${reason} Check that you picked the printer in the list (its Bluetooth name).`, null);
+				return this.#accessoryFailed(`${reason} Check that you picked the printer in the list (its Bluetooth name).`, {
+					triedPort: true
+				});
 			}
 			if (stage === 'open') {
 				// The printer may be off, or this run of the browser has used the port before.
 				return this.#accessoryFailed(
 					`${reason} If ${browser} connected to the printer directly before, ${restartHint(browser).replace(/^Q/, 'q')}`,
-					`Connected through the Pocket Print bridge: ${browser} could not open the printer's Bluetooth connection. ${restartHint(browser)}`
+					{
+						notice: `Connected through the Pocket Print bridge: ${browser} could not open the printer's Bluetooth connection. ${restartHint(browser)}`,
+						hint: `If ${browser} connected to the printer directly before, ${restartHint(browser).replace(/^Q/, 'q')}`,
+						triedPort: true
+					}
 				);
 			}
-			return this.#accessoryFailed(reason, null);
+			return this.#accessoryFailed(reason, { triedPort: true });
 		}
 		this.#spentPorts.add(port);
 		this.connectStep = ACCESSORY_STEP.checking;
@@ -559,9 +577,12 @@ export class Printer {
 		} catch (error) {
 			// #attach closed the transport, and with it the port.
 			if (isNotActivatedRefusal(error)) {
-				return this.#accessoryFailed(NOT_ADDED_FOR_DIRECT, `Connected through the Pocket Print bridge. ${NOT_ADDED_FOR_DIRECT}`);
+				return this.#accessoryFailed(NOT_ADDED_FOR_DIRECT, {
+					notice: `Connected through the Pocket Print bridge. ${NOT_ADDED_FOR_DIRECT}`,
+					triedPort: true
+				});
 			}
-			return this.#accessoryFailed(describeConnectFailure(error, 'bluetooth'), null);
+			return this.#accessoryFailed(describeConnectFailure(error, 'bluetooth'), { triedPort: true });
 		}
 		this.#accessoryPort = port;
 		this.bluetoothRoute = 'direct';
@@ -589,13 +610,18 @@ export class Printer {
 		return {
 			kind: 'failed',
 			reason: `On a Mac, ${browser} can open the printer's Bluetooth connection only once per run. ${restartHint(browser)}`,
-			notice: `Connected through the Pocket Print bridge. ${restartHint(browser)}`
+			notice: `Connected through the Pocket Print bridge. ${restartHint(browser)}`,
+			hint: restartHint(browser),
+			triedPort: false
 		};
 	}
 
-	#accessoryFailed(reason: string, notice: string | null): AccessoryOutcome {
+	#accessoryFailed(
+		reason: string,
+		extra: { notice?: string; hint?: string; triedPort?: boolean } = {}
+	): AccessoryOutcome {
 		this.#note(`direct Bluetooth (iAP2) did not work: ${reason}${this.bridgeSupported ? ' Trying the bridge.' : ''}`);
-		return { kind: 'failed', reason, notice };
+		return { kind: 'failed', reason, notice: extra.notice ?? null, hint: extra.hint ?? null, triedPort: extra.triedPort ?? false };
 	}
 
 	/**
@@ -639,8 +665,15 @@ export class Printer {
 		this.bluetoothChoices = null;
 	}
 
-	/** `notRunning`: what to say, besides the bridge instructions, if the bridge is not running. */
-	async #connectThroughBridge(notRunning: string | null): Promise<void> {
+	/**
+	 * `notRunning`: what to say, besides the bridge instructions, if the bridge is not running.
+	 * `afterDirect`: the Mac's direct route has just tried the printer's port (see
+	 * `#openThroughBridge`). `hint`: added to the message if the bridge is running but fails too.
+	 */
+	async #connectThroughBridge(
+		notRunning: string | null,
+		options: { afterDirect?: boolean; hint?: string | null } = {}
+	): Promise<void> {
 		this.connection = 'connecting';
 		this.link = 'bluetooth';
 		this.connectStep = BRIDGE_STEP;
@@ -670,25 +703,53 @@ export class Printer {
 				this.link = null;
 				return;
 			}
-			await this.#openThroughBridge(session, printers[0]);
+			await this.#openThroughBridge(session, printers[0], options.afterDirect ?? false);
 		} catch (error) {
 			session.close();
 			this.connection = 'disconnected';
 			this.link = null;
-			this.message = describeConnectFailure(error, 'bluetooth');
+			const failure = describeConnectFailure(error, 'bluetooth');
+			this.message = options.hint ? `${failure} ${options.hint}` : failure;
 		}
 	}
 
-	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
+	/**
+	 * Open the printer through the bridge and detect the path. With `afterDirect`, the Mac's
+	 * direct route has just tried the printer's port, and the bridge's opens may be refused for
+	 * a few seconds while macOS lets go of that attempt (seen live, right after Chrome's failed
+	 * opens: "The printer refused the Bluetooth channel"; a new session seconds later opened), so
+	 * a refused first open is tried again, through a new session each time, up to
+	 * BRIDGE_RETRIES_AFTER_DIRECT times.
+	 */
+	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter, afterDirect = false): Promise<void> {
 		// A bridge before 0.2.0 ends the session on a plaintext frame: legacy only, through it.
 		// Legacy after a failed probe needs a fresh link: the bridge takes one open per session,
 		// so `reopen` goes through a new session (waiting while the old link closes).
-		let reopened: BridgeSession | null = null;
-		const open = async (fresh: boolean) => {
-			if (!fresh) return session.open(printer.address);
-			const next = await session.reopen(printer.address);
-			reopened = next.session;
+		let current = session;
+		let reopened = false;
+		const reopen = async () => {
+			const next = await current.reopen(printer.address);
+			current = next.session;
 			return next.transport;
+		};
+		const open = async (fresh: boolean) => {
+			if (fresh) {
+				reopened = true;
+				return reopen();
+			}
+			let tries = 0;
+			for (;;) {
+				try {
+					return tries === 0 ? await current.open(printer.address) : await reopen();
+				} catch (error) {
+					if (!afterDirect || !isPrinterError(error, 'transport') || tries >= BRIDGE_RETRIES_AFTER_DIRECT) throw error;
+					tries++;
+					this.#note(
+						`the bridge could not open the printer right after the direct attempt (${describe(error)}); ` +
+							`trying again (${tries}/${BRIDGE_RETRIES_AFTER_DIRECT})`
+					);
+				}
+			}
 		};
 		const path = await this.#attachBluetooth(open, printer.address, session.plaintext);
 		this.bluetoothRoute = 'bridge';

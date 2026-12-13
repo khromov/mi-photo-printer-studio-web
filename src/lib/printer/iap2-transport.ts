@@ -112,12 +112,15 @@ async function openPort(port: SerialPortLike, log: (text: string) => void, onSte
 
 interface ImageTransfer {
 	total: number;
-	frames: number;
 	started: number;
-	ackMs: number;
-	ackMaxMs: number;
+	/** How long each file frame took to be acknowledged, in order. */
+	ackMs: number[];
 	retransmissions: number;
 	packets: number;
+}
+
+function average(values: readonly number[]): number {
+	return values.length === 0 ? 0 : Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
 }
 
 export class Iap2Transport implements Transport {
@@ -287,7 +290,7 @@ export class Iap2Transport implements Transport {
 		this.#interval = this.#timing.fileFrameIntervalMs;
 		this.#lastFileStart = null;
 		this.#promptFrames = 0;
-		this.#image = { total, frames: 0, started: Date.now(), ackMs: 0, ackMaxMs: 0, retransmissions: 0, packets: 0 };
+		this.#image = { total, started: Date.now(), ackMs: [], retransmissions: 0, packets: 0 };
 	}
 
 	/**
@@ -298,10 +301,8 @@ export class Iap2Transport implements Transport {
 		const { slowAckMs, maxFileFrameIntervalMs, speedUpAfterFrames, fileFrameIntervalMs } = this.#timing;
 		const image = this.#image;
 		if (image) {
-			image.frames++;
 			image.packets += result.packets;
-			image.ackMs += result.ms;
-			image.ackMaxMs = Math.max(image.ackMaxMs, result.ms);
+			image.ackMs.push(result.ms);
 			image.retransmissions += result.retransmissions;
 		}
 		const where = `file frame ${frame.packageNumber}/${frame.packageTotal}`;
@@ -319,11 +320,14 @@ export class Iap2Transport implements Transport {
 			this.#log(`iap2: ${where}: the printer keeps up again; one file frame per ${this.#interval} ms`);
 		}
 		if (image && frame.packageNumber === frame.packageTotal) {
-			const took = Date.now() - image.started;
+			// The first and last quarter show whether the printer fell behind as the transfer went on.
+			const { ackMs } = image;
+			const quarter = Math.max(1, Math.floor(ackMs.length / 4));
 			this.#log(
-				`iap2: ${image.frames} file frames in ${seconds(took)} (${image.packets} packets, ` +
-					`${image.retransmissions} resent; acknowledged in ${Math.round(image.ackMs / Math.max(1, image.frames))} ms ` +
-					`on average, ${image.ackMaxMs} ms at most; one frame per ${this.#interval} ms at the end)`
+				`iap2: ${ackMs.length} file frames in ${seconds(Date.now() - image.started)} (${image.packets} packets, ` +
+					`${image.retransmissions} resent; acknowledged in ${average(ackMs)} ms on average, ` +
+					`${average(ackMs.slice(0, quarter))} ms in the first quarter, ${average(ackMs.slice(-quarter))} ms in the last, ` +
+					`${Math.max(...ackMs)} ms at most; one frame per ${this.#interval} ms at the end)`
 			);
 			this.#image = null;
 		}

@@ -781,6 +781,56 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		expect(current.connectStep).toBeNull();
 	});
 
+	const REFUSED = 'The printer refused the Bluetooth channel (0xe00002bc). Switch it off and on, then try again.';
+	const openFailed = () =>
+		new Iap2Error('open', 'transport', "The browser could not open the printer's Bluetooth port (NetworkError: Failed to open serial port.). Nothing was sent.");
+
+	it('right after the failed direct open, refused bridge opens are tried again, each through a new session (seen live)', async () => {
+		current = macChrome();
+		serial.granted = serialPort();
+		iap2.open.mockRejectedValue(openFailed());
+		const session = runningBridge([PAIRED], { printer: { activated: true } });
+		session.open.mockRejectedValueOnce(new PrinterError('transport', REFUSED));
+		const reopen = session.reopen.getMockImplementation()!;
+		session.reopen.mockRejectedValueOnce(new PrinterError('transport', REFUSED)).mockImplementation(reopen);
+		await current.connectBluetooth();
+		expect(session.reopen).toHaveBeenCalledTimes(2);
+		expect(session.reopen).toHaveBeenCalledWith(TEST_BLUETOOTH_MAC);
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(current.bluetoothPath).toBe('plain');
+		expect(current.notice).toMatch(/^Connected through the Pocket Print bridge: Chrome could not open/);
+		expect(logged(current, /the bridge could not open the printer right after the direct attempt \(The printer refused .*\); trying again \(1\/3\)/)).toBe(true);
+		expect(logged(current, /trying again \(2\/3\)/)).toBe(true);
+	});
+
+	it('if the bridge fails as well, the message still says how to get the direct route back', async () => {
+		current = macChrome();
+		serial.granted = serialPort();
+		iap2.open.mockRejectedValue(openFailed());
+		const session = runningBridge();
+		session.open.mockRejectedValueOnce(new PrinterError('transport', REFUSED));
+		session.reopen.mockRejectedValue(new PrinterError('transport', REFUSED));
+		await current.connectBluetooth();
+		expect(session.reopen).toHaveBeenCalledTimes(3);
+		expect(current.connection).toBe('disconnected');
+		expect(current.bridgeHelp).toBe(false);
+		expect(current.message).toBe(
+			`${REFUSED} If Chrome connected to the printer directly before, quitting Chrome (⌘Q) and reopening it lets it connect directly again.`
+		);
+	});
+
+	it('a refused bridge open is not retried when the direct route never touched the port', async () => {
+		current = macChrome();
+		serial.request.mockRejectedValue(new DOMException('No port selected by the user.', 'NotFoundError'));
+		const session = runningBridge();
+		session.open.mockRejectedValueOnce(new PrinterError('transport', REFUSED));
+		await current.connectBluetooth();
+		expect(session.reopen).not.toHaveBeenCalled();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toBe(REFUSED);
+	});
+
 	it('after Disconnect: says a direct reconnect needs a browser restart; the next connect goes to the bridge without touching the port', async () => {
 		current = macChrome();
 		const port = serialPort();
