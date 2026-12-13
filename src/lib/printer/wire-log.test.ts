@@ -22,6 +22,16 @@ describe('wire log for bug reports', () => {
 		);
 	});
 
+	it('redacts the per-unit code in the event the printer sends after a print', () => {
+		const event =
+			'{"method":"event.big_data","params":{"mijia":{"0":{"finished":3}},"total":{"finished":3,"printed":3},' +
+			'"TMD_code":"000000000000000000000000000000000042","did":"1234567890"}}';
+		const text = redactIdentifiers(event);
+		expect(text).not.toMatch(/0042|1234567890/);
+		expect(text).toContain('"TMD_code":"<redacted>"');
+		expect(text).toContain('"total":{"finished":3,"printed":3}');
+	});
+
 	it('starts with the build and browser, then one timestamped line per entry', () => {
 		const at = new Date(2026, 11, 11, 20, 12, 18, 5).getTime();
 		const text = formatWireLog(
