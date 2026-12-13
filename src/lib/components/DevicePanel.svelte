@@ -22,6 +22,7 @@
 		const status = printer.status;
 		if (printer.ready) return { word: 'Ready', led: 'on' };
 		if (status?.error) return { word: `Error ${status.error}`, led: 'fault' };
+		if (status?.sub_category === 'cleaning') return { word: 'Cleaning', led: 'blink' };
 		return { word: String(status?.category ?? 'Unknown'), led: 'blink' };
 	});
 

@@ -108,7 +108,14 @@ Verified on real hardware with a Python script, ported in
 - Command: `"cmd json\n"` + `{"method":…,"params":…,"id":n}`. Reply: a bare JSON line
   `{"result":…,"id":n}`. **Unknown methods get no reply at all**, so every request has a timeout.
 - `get_prop ["device_info"]` → firmware, hardware revision, SKU, MAC.
-- `mixed_status {}` → `category`, `sub_category`, `error`, `battery-level` (%), `clean_remain`.
+- `mixed_status {}` → `category`, `sub_category`, `error`, `battery-level` (%), `clean_remain`
+  (prints until a cleaning is due: down by one per print, 2 after 18 prints; the official app
+  suggests a cleaning every 20 prints and warns at 0).
+- `clean ["mint"]` (print-head cleaning) → `{"job_id":n}` at once. While it runs,
+  `mixed_status` adds `"job_type":500` and that `job_id`, then reports `processing` /
+  `cleaning` for about 35 s. The printer sends `event.big_data` when it is done (the
+  `cleaned` and `finished` counters both go up by one) and is back to `idle`. `clean_remain`
+  stays where it was.
 - `print_job {"job_type":0,"media_size":5011,"media_type":2010,"copies":1,"channel":2,"file_size":N}`
   → `{"job_id":n}`.
 - Image data: the JPEG in chunks of ≤ 10208 bytes. Each packet is
@@ -478,14 +485,22 @@ order, in up to three stacks of similar height on a CSS grid that wraps to two o
 narrower screens. (It used CSS multi-column before, which Firefox balanced wrongly, letting the
 last column spill out of the panel.) Each entry has a `status`:
 
-- `verified`: confirmed on a real 1S over USB. All of these are read-only today:
+- `verified`: confirmed on a real 1S. All of these are reads except the cleaning:
 
   | Rows | Call |
   | --- | --- |
   | Firmware, hardware revision, SKU, MAC | `get_prop ["device_info"]` |
-  | State, sub-state, error code, battery %, `clean_remain` (raw, meaning unclear) | `mixed_status {}` |
+  | State, sub-state, error code, battery %, prints until cleaning (`clean_remain`) | `mixed_status {}` |
   | `time_left` (raw; likely ms until auto power-off) | `device_status {}` |
   | Twelve lifetime counters (printed, finished, cancelled, paper jam, …) | `get_prop ["big_data"]` |
+  | Clean print head (Advanced panel) | `clean ["mint"]` |
+
+  **Clean print head** is the official app's "Print head cleaning". It asks for confirmation
+  with the official steps (photo paper out, only the orange calibration card in, barcode
+  down; done when the card comes out). It is sent only while the printer is idle with error 0
+  (`needsIdle`): the button stays locked otherwise, and the client asks `mixed_status` in the
+  same turn on the wire before sending it, as it does before a print. While it runs, the
+  printer panel shows **Cleaning**. Confirmed over Bluetooth on the Mac's direct route.
 
 - `unverified`: the exact call is known from the official 1S plugin but **not confirmed over
   USB**. The control is shown disabled, labelled "not yet verified on the 1S", and the
@@ -495,9 +510,8 @@ last column spill out of the panel.) Each entry has a `status`:
   | --- | --- | --- |
   | Cancel current print | `cancel_job [job_id]` | print progress |
   | Resume after paper/error | `resume_printer {}` | print progress |
-  | Clean print head | `clean ["mint"]`, with a caution: the orange calibration card must be under the paper | Advanced panel |
   | Confirm job | `confirm_job [job_id]` | no UI, documented only |
-  | `clean_data` | `clean_data {"delay_times": 20}` | no UI, documented only |
+  | `clean_data` | `clean_data {"delay_times": 20}` (the official client logs it as setting the cleaning count; it probably resets `clean_remain`) | no UI, documented only |
 
 - **Auto power-off is not available on the 1S** (`get_prop ["off_interval"]` answers `{}` and
   the official 1S client has no such method). The row says so; nothing is read or sent.
@@ -555,7 +569,8 @@ photos and no device identifiers.
   as the first frames, a printed photo on the legacy path (250 ms per file frame) and, before
   the route went legacy-first, two in plaintext (300 and 200 ms), the Disconnect notice, the
   bridge fallback after a direct connection and in a reloaded page (with the bridge retry),
-  and a direct connection again after quitting Chrome.
+  and a direct connection again after quitting Chrome. On that route, too, a print-head
+  cleaning (`clean ["mint"]`) with only the orange card loaded: about 35 s, card ejected.
 - Bluetooth, against the fake printer (added to Mi Home or not) and a mock Web Serial port: the
   codec vectors of both paths, fragmented / junk / truncated / bad-checksum input, NUL-ended
   replies, error events, wrong-address handling, the print flow's frames on both paths
@@ -586,7 +601,8 @@ photos and no device identifiers.
   (Chromium only), its fallbacks (no iAP2, a port that will not open, a refusal, no answer, the
   chooser closed), the once-per-run handling, the bridge retry, and which address is
   remembered (a refused one never; a working one replaces a stale one).
-- **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
+- **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume,
+  `clean_data`),
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
   flow over Web Serial on Windows and Linux, the -8201 trigger for the legacy reconnect (on a printer not added to
   Mi Home; the reconnect itself was checked through the bridge), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.

@@ -228,10 +228,11 @@ function isVerifiedSettingCommand(
  *   core      get_prop ["device_info"] · mixed_status {} · print_job {job_type: 0, …} · job_info [id]
  *   settings  the read/write command of a registry entry whose status is 'verified'
  *
- * Today the verified settings are read-only: get_prop ["big_data"] and device_status {}.
+ * Today the verified settings are the reads get_prop ["big_data"] and device_status {}, and
+ * one action, clean ["mint"] (a print-head cleaning pass).
  *
  * Everything else throws before a single byte is written: unverified entries (cancel_job,
- * resume_printer, confirm_job, clean, clean_data), any set_* or other get_prop that no
+ * resume_printer, confirm_job, clean_data), any set_* or other get_prop that no
  * verified entry declares, and everything on the hard denylist (firmware, OTA, reset,
  * reboot, service modes, …), which stays refused even if a registry entry asks for it. The
  * debug shell is unreachable anyway: only "cmd json" and "cmd data" frames are ever built.
@@ -520,16 +521,18 @@ export class PrinterClient {
 
 	/**
 	 * Change a setting or run an action from the registry. Only entries marked 'verified' are
-	 * ever sent; for anything else this throws before the transport is touched.
+	 * ever sent; for anything else this throws before the transport is touched. An entry with
+	 * `needsIdle` is sent only if `mixed_status`, asked in the same turn, says idle with error 0.
 	 */
 	async writeSetting(id: string, value: SettingValue = null): Promise<unknown> {
 		const entry = this.#registry.find((candidate) => candidate.id === id);
 		const write = assertWritable(entry, id, value);
 		const params = write.params(value);
 		assertAllowedCommand(write.method, params, this.#registry);
-		const { result } = await this.#exclusive(() =>
-			this.#rpc(write.method, params, this.#timing.rpcMs)
-		);
+		const { result } = await this.#exclusive(async () => {
+			if (entry?.needsIdle) assertReadyToPrint(await this.#status());
+			return this.#rpc(write.method, params, this.#timing.rpcMs);
+		});
 		const read = entry?.read;
 		if (read) {
 			// Read the value back so the panel shows what the printer actually stored.

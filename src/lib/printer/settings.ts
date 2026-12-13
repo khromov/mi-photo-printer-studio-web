@@ -11,7 +11,7 @@
  * `write` (and `read`) definition if the confirmed call differs, then change its `status` to
  * 'verified'. That one line is the switch; nothing else needs wiring.
  *
- * Sources: replies seen on a real 1S over USB; the official Xiaomi 1S plugin
+ * Sources: replies seen on a real 1S over USB and Bluetooth; the official Xiaomi 1S plugin
  * (xiaomi.printer.mintg), whose client methods are mixed_status, get_prop, print_job,
  * job_info, cancel_job, confirm_job, resume_printer, clean, clean_data and a firmware
  * upgrade; and Hannto's SDK.
@@ -71,6 +71,12 @@ export interface SettingEntry {
 	 * the UI asks for confirmation with this text before running it.
 	 */
 	caution?: string;
+	/**
+	 * For an action the printer runs as a job of its own (a cleaning): it is only sent while
+	 * the printer is idle with error 0, which the client checks in the same turn on the wire,
+	 * and the UI keeps the control locked otherwise. The official app has the same rule.
+	 */
+	needsIdle?: boolean;
 	/** How to show the value. Default: the value followed by `unit`. */
 	format?(value: SettingValue): string;
 	/** Set when the printer does not have this setting. The row shows this text, no control. */
@@ -162,8 +168,10 @@ export const SETTINGS: readonly SettingEntry[] = [
 			typeof value === 'number' && value !== 0 ? describeErrorCode(value) : String(value)
 	}),
 	info('battery-level', 'Battery', 'Status', MIXED_STATUS, { unit: '%' }),
-	info('clean_remain', 'clean_remain', 'Status', MIXED_STATUS, {
-		note: 'Raw value. Meaning unclear, possibly sheets left.'
+	// The official app recommends a cleaning every 20 prints and warns when this reaches 0. Seen
+	// on a 1S: 2 after 18 prints, down by one per print, and still 2 after a cleaning pass.
+	info('clean_remain', 'Prints until cleaning', 'Status', MIXED_STATUS, {
+		note: 'Counts down by one per print. The official app suggests cleaning at 0. A cleaning pass does not reset it.'
 	}),
 
 	// ---- Verified, read-only: device_status {} (the mixed_status fields plus time_left)
@@ -198,18 +206,24 @@ export const SETTINGS: readonly SettingEntry[] = [
 		unavailable: 'Not available on the 1S'
 	},
 
-	// ---- Unverified. Exact calls from the official 1S plugin, not yet confirmed over USB.
-	// Nothing below is ever sent until its `status` is flipped to 'verified'.
+	// ---- Verified on a real 1S (over Bluetooth, the Mac's direct route), the call of the
+	// official app's "Print head cleaning". It answers {"job_id":n} at once; the printer then
+	// reports processing / cleaning (job_type 500) for about 35 s and goes back to idle once it
+	// has ejected the card. The official steps: photo paper out, only the orange card in.
 	{
 		id: 'clean',
 		label: 'Clean print head',
 		group: 'Maintenance',
 		kind: 'action',
 		write: { method: 'clean', params: () => ['mint'] },
-		status: 'unverified',
+		status: 'verified',
+		needsIdle: true,
 		caution:
-			'This runs a print-head cleaning pass. The orange calibration card must be under the photo paper first.'
+			'This runs a print-head cleaning pass. Take the photo paper out first, then load only the orange calibration card, barcode facing down. Cleaning is done when the printer ejects the card.'
 	},
+
+	// ---- Unverified. Exact calls from the official 1S plugin, not yet confirmed on a real 1S.
+	// Nothing below is ever sent until its `status` is flipped to 'verified'.
 	{
 		id: 'cancel_job',
 		label: 'Cancel current print',

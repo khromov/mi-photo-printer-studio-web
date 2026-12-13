@@ -454,12 +454,15 @@ describe('allowlist', () => {
 		);
 	});
 
+	it('allows the one verified action, clean ["mint"]', () => {
+		expect(() => assertAllowedCommand('clean', ['mint'])).not.toThrow();
+	});
+
 	it.each<[string, unknown]>([
 		['cancel_job', [1]],
 		['resume_printer', {}],
 		['resume_printer', []],
 		['confirm_job', [1]],
-		['clean', ['mint']],
 		['clean_data', { delay_times: 20 }],
 		['clean_eng', {}],
 		['upgrade-firmware', {}],
@@ -524,13 +527,32 @@ describe('settings registry enforcement', () => {
 		['cancel_job', 1],
 		['resume_printer', null],
 		['confirm_job', 1],
-		['clean', null],
 		['clean_data', null]
 	])('refuses to write unverified "%s" without touching the transport', async (id, value) => {
 		const { printer, client } = connect();
 		await expect(client.writeSetting(id, value)).rejects.toMatchObject({ code: 'unverified' });
 		await vi.advanceTimersByTimeAsync(100);
 		expect(printer.frames).toHaveLength(0);
+	});
+
+	it('starts a cleaning only after mixed_status says idle, in one turn on the wire', async () => {
+		const { printer, client } = connect({ methods: { clean: () => ({ job_id: 22 }) } });
+		expect(await after(5, client.writeSetting('clean', null))).toEqual({ job_id: 22 });
+		expect(printer.frames.map(ascii)).toEqual([
+			'cmd json\n{"method":"mixed_status","params":{},"id":1}',
+			'cmd json\n{"method":"clean","params":["mint"],"id":2}'
+		]);
+	});
+
+	it.each([
+		['cleaning', { ...SAMPLE_STATUS, category: 'processing', sub_category: 'cleaning' }],
+		['in error', { ...SAMPLE_STATUS, error: -7101 }]
+	])('does not start a cleaning while the printer is %s', async (_, status) => {
+		const { printer, client } = connect({ status, methods: { clean: () => ({ job_id: 22 }) } });
+		await expect(after(5, client.writeSetting('clean', null))).rejects.toMatchObject({
+			code: 'not-ready'
+		});
+		expect(methods(printer)).toEqual(['mixed_status']);
 	});
 
 	it('refuses read-only and unknown settings without touching the transport', async () => {
@@ -606,7 +628,7 @@ describe('settings registry enforcement', () => {
 		for (const frame of printer.frames) expect(() => assertSafeFrame(frame)).not.toThrow();
 
 		// Everything else in that registry is still unverified and still blocked.
-		await expect(client.writeSetting('clean', null)).rejects.toMatchObject({ code: 'unverified' });
+		await expect(client.writeSetting('clean_data', null)).rejects.toMatchObject({ code: 'unverified' });
 		await expect(client.writeSetting('confirm_job', 7)).rejects.toMatchObject({ code: 'unverified' });
 		expect(printer.frames).toHaveLength(2);
 	});

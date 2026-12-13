@@ -132,7 +132,10 @@ describe('settings registry', () => {
 
 	it('reads only with the four calls verified on the 1S', () => {
 		const verified = SETTINGS.filter((entry) => entry.status === 'verified');
-		expect(verified.every((entry) => entry.kind === 'info')).toBe(true);
+		// Every verified entry is a read, except the one verified action: the cleaning.
+		expect(verified.filter((entry) => entry.kind !== 'info').map((entry) => entry.id)).toEqual([
+			'clean'
+		]);
 		const reads = new Set(verified.flatMap((entry) => (entry.read ? [commandKey(entry.read)] : [])));
 		expect(reads).toEqual(
 			new Set(['get_prop ["device_info"]', 'mixed_status {}', 'device_status {}', 'get_prop ["big_data"]'])
@@ -161,13 +164,17 @@ describe('settings registry', () => {
 		expect(resume).toMatchObject({ kind: 'action', status: 'unverified', placement: 'print-progress' });
 		expect(resume.write?.method).toBe('resume_printer');
 		expect(resume.write?.params(null)).toEqual({}); // {} on the 1S, not []
+	});
 
+	it('offers the print-head cleaning verified on a 1S, only while idle and after a caution', () => {
 		const clean = getSetting('clean')!;
-		expect(clean).toMatchObject({ kind: 'action', status: 'unverified' });
+		expect(clean).toMatchObject({ kind: 'action', status: 'verified', needsIdle: true });
 		expect(clean.placement ?? 'settings').toBe('settings');
 		expect(clean.write?.method).toBe('clean');
 		expect(clean.write?.params(null)).toEqual(['mint']);
-		expect(clean.caution).toMatch(/orange calibration card must be under the photo paper/);
+		// The official steps: photo paper out, only the orange card in, barcode down.
+		expect(clean.caution).toMatch(/Take the photo paper out first/);
+		expect(clean.caution).toMatch(/only the orange calibration card, barcode facing down/);
 	});
 
 	it('documents confirm_job and clean_data without giving them any UI', () => {
@@ -184,11 +191,13 @@ describe('settings registry', () => {
 		expect(SETTINGS.some((entry) => entry.write?.method === 'clean_eng')).toBe(false);
 	});
 
-	it('enables nothing today', () => {
-		expect(SETTINGS.filter(isSettingEnabled)).toEqual([]);
-		expect(SETTINGS.filter((entry) => entry.write).every((entry) => entry.status === 'unverified')).toBe(
-			true
-		);
+	it('enables only the print-head cleaning today', () => {
+		expect(SETTINGS.filter(isSettingEnabled).map((entry) => entry.id)).toEqual(['clean']);
+		expect(
+			SETTINGS.filter((entry) => entry.write && entry.id !== 'clean').every(
+				(entry) => entry.status === 'unverified'
+			)
+		).toBe(true);
 	});
 
 	it('contains nothing from the firmware / OTA / reset family', () => {

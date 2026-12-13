@@ -58,6 +58,10 @@ this kind of Bluetooth. You can still load a photo and check the crop.
   recommended. Leave it off for dark photos: near-black areas can turn grey-green.
 - **Keep the orange calibration card** that comes with each paper pack. If prints show white
   lines or scratches, put it under the photo paper to calibrate the printer.
+- **Clean print head** (under **Advanced**) removes dust that causes stripes in prints. Take the
+  photo paper out, load only the orange card with the barcode facing down, then click **Run**.
+  It takes about 35 seconds and is done when the card comes out. **Prints until cleaning**
+  shows how many prints are left before the official app would suggest a cleaning.
 
 ## Credits
 

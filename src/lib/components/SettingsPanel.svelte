@@ -86,13 +86,17 @@
 		return entry.format ? entry.format(value) : `${value}${entry.unit ?? ''}`;
 	}
 
-	/** Controls are live only for verified entries, while connected and not mid-print. */
+	/**
+	 * Controls are live only for verified entries, while connected and not mid-print; one that
+	 * starts a job on the printer (a cleaning) only while it is idle with error 0.
+	 */
 	function locked(entry: SettingEntry): boolean {
 		return (
 			!isSettingEnabled(entry) ||
 			!printer.connected ||
 			printer.jobActive ||
-			printer.settingBusy !== null
+			printer.settingBusy !== null ||
+			(entry.needsIdle === true && !printer.ready)
 		);
 	}
 
