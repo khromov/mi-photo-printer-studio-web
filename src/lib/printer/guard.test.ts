@@ -528,6 +528,29 @@ describe('a Bluetooth link limited to one path', () => {
 		);
 	});
 
+	it('file frames are opaque image data: their shape is checked, by path, but not their key', () => {
+		const image = new Uint8Array(892 * 2 + 10).fill(0x5a);
+		const legacyFiles = buildLegacyFileFrames(7, image, key);
+		const plainFiles = buildPlainFileFrames(7, image, 2);
+		// Under only 'legacy', legacy file frames pass; a plaintext (type-0) file frame never does.
+		for (const frame of legacyFiles) expect(() => assertSafeBluetoothFrames(frame, key, 'legacy')).not.toThrow();
+		for (const frame of plainFiles) expect(() => assertSafeBluetoothFrames(frame, key, 'legacy')).toThrow(forbidden);
+		// Without a key, legacy file frames are refused like legacy commands.
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], null)).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], null, 'legacy')).toThrow(forbidden);
+		// Under only 'plaintext', the other way round.
+		expect(() => assertSafeBluetoothFrames(plainFiles[0], null, 'plaintext')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], key, 'plaintext')).toThrow(forbidden);
+		// Not key-checked: a legacy file frame made under another key passes (the image is opaque),
+		// while its shape rules still hold (legacy file frames always split, arc_msg_sn 0).
+		const otherKey = buildLegacyFileFrames(7, image, deriveLegacyKey('02:11:22:33:44:55'));
+		expect(() => assertSafeBluetoothFrames(otherKey[0], key, 'legacy')).not.toThrow();
+		const unsplit = encodeFrame({ ...parseFrames(legacyFiles[0])[0], split: false });
+		expect(() => assertSafeBluetoothFrames(unsplit, key, 'legacy')).toThrow(forbidden);
+		const numbered = encodeFrame({ ...parseFrames(legacyFiles[0])[0], arcMsgSn: 1 });
+		expect(() => assertSafeBluetoothFrames(numbered, key, 'legacy')).toThrow(forbidden);
+	});
+
 	it('plaintext only refuses legacy; without a limit both pass, as before', () => {
 		expect(() => assertSafeBluetoothFrames(legacy, key, 'plaintext')).toThrow(forbidden);
 		expect(() => assertSafeBluetoothFrames(plain, key, 'plaintext')).not.toThrow();

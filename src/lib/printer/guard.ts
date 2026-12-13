@@ -14,11 +14,12 @@
  * (type 2) Hannto frames, JSON commands on channel 1 and image data on channel 2, and the
  * command inside (decrypted, for type 2) gets exactly the same checks.
  *
- * On the iAP2 route (macOS), the transport checks every Hannto frame that way (legacy only,
- * under the key of the address the printer named) before wrapping it, and the link runs every packet it writes through `assertSafeIap2Packet`:
- * the detect sequence, a SYN+ACK that echoes the printer's own link parameters, bare ACKs,
- * the few control-session messages in IAP2_DEVICE_MESSAGES, and External Accessory data on
- * the app's own session. Nothing else.
+ * On the iAP2 route (macOS), the transport checks every Hannto frame that way before wrapping
+ * it, limited to the link's path (legacy frames, the JSON commands decrypting under the key of
+ * the address in use; or plaintext frames), and the link runs every packet it writes through
+ * `assertSafeIap2Packet`: the detect sequence, a SYN+ACK that echoes the printer's own link
+ * parameters, bare ACKs, the few control-session messages in IAP2_DEVICE_MESSAGES, and External
+ * Accessory data on the app's own session. Nothing else.
  *
  * This is a denylist, not the policy. The policy (which commands are sent at all) is the
  * allowlist in protocol.ts plus the `status: 'verified'` gate of the settings registry.
@@ -248,13 +249,18 @@ function assertBluetoothFrame(frame: Frame, key: Uint8Array | null): void {
  * Throws a `forbidden` PrinterError unless `bytes` is nothing but whole, well-formed Hannto
  * frames of the two paths this app speaks: plaintext (type 0) or legacy (type 2), each either a
  * JSON command on channel 1, whose body (decrypted, for type 2) passes exactly the checks a USB
- * "cmd json" frame gets, or image data on channel 2. Each frame is checked on its own: the
- * printer itself refuses a frame of the other mode on a link (bluetooth.ts), so keeping a link
- * to one mode is the wires' job, not this floor's.
+ * "cmd json" frame gets, or image data on channel 2. Image data is opaque here: a file frame's
+ * shape is checked (channel, file encoding, package numbers, split flag, body size, arc_msg_sn)
+ * but not its content, so a legacy file frame is not checked against the key. Each frame is
+ * checked on its own: the printer itself refuses a frame of the other mode on a link
+ * (bluetooth.ts), so keeping a link to one mode is the wires' job, not this floor's, unless a
+ * transport asks for it with `only`.
  *
  * `key` is the legacy key of the printer the transport is talking to, or null when its address
- * is not known: then every legacy frame is refused, since there is no way to read it. `only`
- * limits a transport to one path: the iAP2 route sends legacy frames and nothing else.
+ * is not known: then every legacy frame is refused, JSON and file frames alike, since there is
+ * no way to read it. `only` limits a transport to one path, by encryption type, for every
+ * frame: the iAP2 route sends the path its link took (legacy, or plaintext when no address is
+ * known) and nothing else.
  */
 export function assertSafeBluetoothFrames(
 	bytes: Uint8Array,
