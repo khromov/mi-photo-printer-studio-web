@@ -30,6 +30,10 @@
  * The floor: every frame passes `assertSafeBluetoothFrames` before it is wrapped, without an
  * address, so plaintext frames only (the iAP2 route never takes the legacy path); every packet
  * then passes `assertSafeIap2Packet` in the link.
+ *
+ * Verified on a real 1S (firmware 2.1.2_0015, macOS 27, Chrome 159): the open retry, status
+ * and device info, and a 1040 × 1560 photo printed at 300 ms and at 200 ms per file frame
+ * (209 frames, no resends).
  */
 import { plainWireFormat } from './bluetooth';
 import { BLUETOOTH, IAP2 } from './config';

@@ -235,9 +235,9 @@ export const BLUETOOTH = {
  * The printer's External Accessory path is slower than its iAP2 link, and link-level ACKs do
  * not hold it back: file frames sent about 95 ms apart (~10.6 KB/s) were acknowledged at first,
  * then after about 70 frames the printer stopped acknowledging and dropped the channel (job
- * aborted, no sheet used); about one frame a second printed fine. So every Hannto frame goes
- * in packets of its own, the next only after the previous one is acknowledged plus
- * `frameGapMs`, and file frames at most one per `fileFrameIntervalMs`.
+ * aborted, no sheet used), while 200 ms, 300 ms and about one second apart all printed fine.
+ * So every Hannto frame goes in packets of its own, the next only after the previous one is
+ * acknowledged plus `frameGapMs`, and file frames at most one per `fileFrameIntervalMs`.
  */
 export const IAP2 = {
 	/** The External Accessory protocol the 1S offers for the print protocol. */
@@ -270,8 +270,14 @@ export const IAP2 = {
 		 * within ~30 ms of the previous ACK can be dropped; 150 ms later it is answered.
 		 */
 		frameGapMs: 50,
-		/** File frames start at least this far apart (one 988-byte frame per 300 ms is ~3.3 KB/s). */
-		fileFrameIntervalMs: 300,
+		/**
+		 * File frames start at least this far apart: one 988-byte frame per 250 ms, ~3.9 KB/s, a
+		 * 1040 × 1560 photo (209 frames) in about 52 s. Measured on a real 1S (macOS, Chrome): at
+		 * 300 ms and at 200 ms a photo printed fine with no resends, acknowledgements flat
+		 * through the transfer (40 ms and 47 ms on average); at ~95 ms the printer stopped
+		 * acknowledging after ~70 frames. 250 keeps a margin below the fastest proven rate.
+		 */
+		fileFrameIntervalMs: 250,
 		/**
 		 * A file frame acknowledged slower than `slowAckMs`, or resent, doubles the interval, up to
 		 * `maxFileFrameIntervalMs`; after `speedUpAfterFrames` prompt ones it halves again, down to
