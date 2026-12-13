@@ -34,21 +34,26 @@ export const BRIDGE = {
 	plaintextSince: '0.2.0'
 } as const;
 
-/** "1.2.3" (anything after the patch number ignored) → [1, 2, 3]; null if it is not one. */
-function versionParts(version: string): [number, number, number] | null {
-	const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
-	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+/** "1.2.3", "1.2.3-beta.1" or "1.2.3+build" → its number and whether it is a prerelease; null otherwise. */
+function parseVersion(version: string): { core: [number, number, number]; prerelease: boolean } | null {
+	const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+	if (!match) return null;
+	return { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: match[4] !== undefined };
 }
 
-/** Does a bridge reporting `version` in its hello pass plaintext frames? Unknown versions: no. */
+/**
+ * Does a bridge reporting `version` in its hello pass plaintext frames? By semver precedence
+ * against BRIDGE.plaintextSince (a release): a prerelease of that same version (0.2.0-beta.1)
+ * comes before it, so it does not count. Unknown versions: no.
+ */
 export function bridgeTakesPlaintext(version: string): boolean {
-	const have = versionParts(version);
-	const need = versionParts(BRIDGE.plaintextSince);
+	const have = parseVersion(version);
+	const need = parseVersion(BRIDGE.plaintextSince);
 	if (!have || !need) return false;
 	for (let i = 0; i < 3; i++) {
-		if (have[i] !== need[i]) return have[i] > need[i];
+		if (have.core[i] !== need.core[i]) return have.core[i] > need.core[i];
 	}
-	return true;
+	return !have.prerelease;
 }
 
 export interface PairedPrinter {
