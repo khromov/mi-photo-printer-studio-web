@@ -512,6 +512,29 @@ describe('Bluetooth floor (plaintext frames)', () => {
 	});
 });
 
+describe('a Bluetooth link limited to one path', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const json = '{"method":"mixed_status","params":{},"id":1}';
+	const plain = buildPlainJsonFrame(json, 1);
+	const legacy = buildLegacyJsonFrame(json, key, 1);
+
+	it('legacy only (the iAP2 route): legacy frames under the key pass, plaintext ones never', () => {
+		expect(() => assertSafeBluetoothFrames(legacy, key, 'legacy')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(plain, key, 'legacy')).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(Uint8Array.from([...legacy, ...plain]), key, 'legacy')).toThrow(forbidden);
+		// Under another printer's key the body is not JSON: refused as before.
+		expect(() => assertSafeBluetoothFrames(buildLegacyJsonFrame(json, deriveLegacyKey('02:11:22:33:44:55'), 1), key, 'legacy')).toThrow(
+			forbidden
+		);
+	});
+
+	it('plaintext only refuses legacy; without a limit both pass, as before', () => {
+		expect(() => assertSafeBluetoothFrames(legacy, key, 'plaintext')).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(plain, key, 'plaintext')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(Uint8Array.from([...legacy, ...plain]), key)).not.toThrow();
+	});
+});
+
 describe('the iAP2 floor (macOS direct route)', () => {
 	const synParams = parseLinkPacket(ACCESSORY_SYN).payload;
 	/** During the External Accessory session, for protocol 5 (com.hannto.mint on the 1S). */

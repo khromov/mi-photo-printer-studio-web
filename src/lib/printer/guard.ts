@@ -14,8 +14,8 @@
  * (type 2) Hannto frames, JSON commands on channel 1 and image data on channel 2, and the
  * command inside (decrypted, for type 2) gets exactly the same checks.
  *
- * On the iAP2 route (macOS), the transport checks every Hannto frame that way (plaintext only)
- * before wrapping it, and the link runs every packet it writes through `assertSafeIap2Packet`:
+ * On the iAP2 route (macOS), the transport checks every Hannto frame that way (legacy only,
+ * under the key of the address the printer named) before wrapping it, and the link runs every packet it writes through `assertSafeIap2Packet`:
  * the detect sequence, a SYN+ACK that echoes the printer's own link parameters, bare ACKs,
  * the few control-session messages in IAP2_DEVICE_MESSAGES, and External Accessory data on
  * the app's own session. Nothing else.
@@ -253,9 +253,14 @@ function assertBluetoothFrame(frame: Frame, key: Uint8Array | null): void {
  * to one mode is the wires' job, not this floor's.
  *
  * `key` is the legacy key of the printer the transport is talking to, or null when its address
- * is not known: then every legacy frame is refused, since there is no way to read it.
+ * is not known: then every legacy frame is refused, since there is no way to read it. `only`
+ * limits a transport to one path: the iAP2 route sends legacy frames and nothing else.
  */
-export function assertSafeBluetoothFrames(bytes: Uint8Array, key: Uint8Array | null): void {
+export function assertSafeBluetoothFrames(
+	bytes: Uint8Array,
+	key: Uint8Array | null,
+	only?: 'plaintext' | 'legacy'
+): void {
 	let frames: Frame[];
 	try {
 		frames = parseFrames(bytes);
@@ -263,7 +268,14 @@ export function assertSafeBluetoothFrames(bytes: Uint8Array, key: Uint8Array | n
 		refuse(`malformed Bluetooth frames (${error instanceof Error ? error.message : String(error)})`);
 	}
 	if (frames.length === 0) refuse('an empty Bluetooth write');
-	for (const frame of frames) assertBluetoothFrame(frame, key);
+	for (const frame of frames) {
+		const legacy = frame.encryption === ENCRYPTION.legacyRc4;
+		if (only === 'legacy' && !legacy) refuse('a frame other than legacy on a link that takes only the legacy path');
+		if (only === 'plaintext' && frame.encryption !== ENCRYPTION.none) {
+			refuse('a frame other than plaintext on a link that takes only plaintext');
+		}
+		assertBluetoothFrame(frame, key);
+	}
 }
 
 /* ---------------------------------------------------------------- iAP2 */
@@ -383,8 +395,8 @@ function assertAllowedIap2Control(payload: Uint8Array, context: Iap2FloorContext
  * and nothing before the printer has proposed the link.
  *
  * The External Accessory data is Hannto frames in pieces, which a single packet cannot show
- * whole: the transport runs every frame through `assertSafeBluetoothFrames` (plaintext only)
- * before it is split into packets.
+ * whole: the transport runs every frame through `assertSafeBluetoothFrames` (legacy only, under
+ * the printer's key) before it is split into packets.
  */
 export function assertSafeIap2Packet(bytes: Uint8Array, context: Iap2FloorContext): void {
 	if (sameBytes(bytes, IAP2_DETECT)) return;
