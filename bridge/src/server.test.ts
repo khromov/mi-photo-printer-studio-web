@@ -8,9 +8,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BRIDGE } from '../../src/lib/printer/bridge-protocol';
 import {
 	CHANNEL,
+	ENCRYPTION,
 	buildLegacyJsonFrame,
+	buildPlainFileFrames,
+	buildPlainJsonFrame,
 	decodeLegacyResponse,
+	decodePlainResponse,
 	deriveLegacyKey,
+	encodeFrame,
 	parseFrames
 } from '../../src/lib/printer/hannto';
 import { encodeJsonCommand } from '../../src/lib/printer/protocol';
@@ -157,6 +162,49 @@ describe('a session', () => {
 		const json = JSON.parse(new TextDecoder().decode(decodeLegacyResponse(frame, KEY)));
 		expect(json).toEqual({ result: SAMPLE_STATUS, id: 7 });
 		client.ws.close();
+	});
+
+	it('relays plaintext frames too, for a printer added to Mi Home', async () => {
+		const { port, platform } = await start(fakePlatform({ activated: true }));
+		const client = openClient(port);
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await client.next('opened');
+
+		client.ws.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1));
+		const [reply] = await client.binary(1);
+		const [frame] = parseFrames(reply);
+		expect(frame.encryption).toBe(ENCRYPTION.none);
+		expect(JSON.parse(new TextDecoder().decode(decodePlainResponse(frame)))).toEqual({ result: SAMPLE_STATUS, id: 1 });
+		// Image frames as the app batches them, three to a message.
+		const frames = buildPlainFileFrames(1, new Uint8Array(3000), 2);
+		client.ws.send(new Uint8Array(frames.flatMap((bytes) => [...bytes])));
+		await vi.waitFor(() => expect(platform.printer?.fileFrames).toHaveLength(frames.length));
+		client.ws.close();
+	});
+
+	it('refuses plaintext frames that fail the floor, and ends the session', async () => {
+		const { port, platform } = await start(fakePlatform({ activated: true }));
+		const client = openClient(port);
+		client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await client.next('opened');
+		client.ws.send(buildPlainJsonFrame('{"method":"factory_reset","params":{},"id":1}', 1));
+		expect((await client.next('error')).message).toMatch(/Refused by the bridge.*denylist/);
+		expect(await client.closed).toBe(1008);
+		expect(platform.printer?.frames).toEqual([]);
+	});
+
+	it('refuses the DH handshake channel and the AES types', async () => {
+		for (const fields of [{ channel: 255 }, { encryption: 5 }]) {
+			const { port, platform } = await start(fakePlatform({ activated: true }));
+			const client = openClient(port);
+			client.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+			await client.next('opened');
+			client.ws.send(encodeFrame({ ...parseFrames(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1))[0], ...fields }));
+			expect((await client.next('error')).message).toMatch(/Refused by the bridge/);
+			expect(platform.printer?.frames).toEqual([]);
+			await bridge?.close();
+			bridge = null;
+		}
 	});
 
 	it('refuses frames that fail the floor, and ends the session', async () => {

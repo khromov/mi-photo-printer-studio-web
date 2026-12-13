@@ -22,8 +22,10 @@ number and relays bytes between it and the web page.
 - Listens on `127.0.0.1` only (default port 47320) and accepts only the Pocket Print site, plus
   `http://localhost` / `127.0.0.1` pages for development (`--allow-origin` adds more).
 - Lists and opens only photo printers **already paired** with this computer. It never scans.
-- Passes on only the app's legacy print-protocol frames, checked against the same hard limits
-  the app uses (no firmware, reset or service commands; photo jobs only).
+- Passes on only the app's print-protocol frames (plaintext for a printer added to the Mi Home
+  app, otherwise the legacy ones keyed from its address), checked against the same hard limits
+  the app uses (no firmware, reset or service commands; photo jobs only). Plaintext needs
+  0.2.0 or later; with an older bridge the app keeps to the legacy frames.
 - One printer connection at a time. No network access, no accounts, nothing stored.
 
 ## Platforms

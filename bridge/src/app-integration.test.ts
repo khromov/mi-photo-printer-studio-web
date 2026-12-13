@@ -2,18 +2,21 @@
  * The app's bridge client (src/lib/printer/local-bridge.ts) against the real bridge server:
  * the whole Bluetooth-through-the-bridge stack over real sockets on 127.0.0.1:
  * PrinterClient → Bluetooth wire format → BridgeSession/BridgeTransport → WebSocket →
- * bridge server (origin check, floor) → fake platform → fake printer speaking type-2 frames.
+ * bridge server (origin check, floor) → fake platform → fake printer speaking Hannto frames
+ * (legacy type 2, or plaintext for one added to Mi Home).
  * Node's WebSocket stands in for the browser's (with the Origin a dev page would send).
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { legacyWireFormat } from '../../src/lib/printer/bluetooth';
+import { autoBluetoothWire, isNotActivatedRefusal, legacyWireFormat } from '../../src/lib/printer/bluetooth';
 import { BLUETOOTH } from '../../src/lib/printer/config';
 import { isPrinterError } from '../../src/lib/printer/errors';
 import { BRIDGE_NOT_RUNNING, BridgeSession, type BridgeSessionOptions } from '../../src/lib/printer/local-bridge';
 import { PrinterClient } from '../../src/lib/printer/protocol';
+import { ENCRYPTION } from '../../src/lib/printer/hannto';
 import { SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from '../../src/lib/printer/test-utils';
 import { fakePlatform, type FakePlatform } from './fake-platform';
 import { createBridge, type Bridge } from './server';
+import { VERSION } from './version';
 
 let bridge: Bridge | null = null;
 
@@ -27,8 +30,11 @@ const asDevPage = (url: string) =>
 		headers: { Origin: 'http://localhost:5173' }
 	});
 
-async function start(platform: FakePlatform = fakePlatform()): Promise<BridgeSessionOptions & { platform: FakePlatform }> {
-	bridge = createBridge({ platform, version: '0.0.0-test', port: 0 });
+async function start(
+	platform: FakePlatform = fakePlatform(),
+	version = '0.0.0-test'
+): Promise<BridgeSessionOptions & { platform: FakePlatform }> {
+	bridge = createBridge({ platform, version, port: 0 });
 	const port = await bridge.listen();
 	return { url: `ws://127.0.0.1:${port}/v1`, createSocket: asDevPage, platform };
 }
@@ -74,6 +80,52 @@ describe('Bluetooth through the local bridge', () => {
 			channel: BLUETOOTH.printJobChannel,
 			file_size: 4000
 		});
+		await client.close();
+	});
+
+	it('this bridge takes plaintext; the app reads that from its hello', async () => {
+		const current = await BridgeSession.connect(await start(fakePlatform(), VERSION));
+		expect(current.plaintext).toBe(true);
+		current.close();
+		await bridge?.close();
+		const old = await BridgeSession.connect(await start(fakePlatform(), '0.1.2'));
+		expect(old.plaintext).toBe(false);
+		old.close();
+	});
+
+	it('reaches a printer added to Mi Home in plaintext and prints, without the bridge refusing anything', async () => {
+		const options = await start(fakePlatform({ activated: true, jobId: 4 }), VERSION);
+		const session = await BridgeSession.connect(options);
+		const transport = await session.open(TEST_BLUETOOTH_MAC);
+		const wire = autoBluetoothWire();
+		const client = new PrinterClient(transport, {
+			wire,
+			timing: { rpcMs: 1000, pollIntervalMs: 5, ackSettleMs: 20 }
+		});
+		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		const image = jpeg(5000);
+		await expect(client.print(image)).resolves.toMatchObject({ jobId: 4, jobState: 'finished' });
+		const printer = options.platform.printer!;
+		expect(wire.path).toBe('plain');
+		expect(printer.receivedImage).toEqual(image);
+		expect(printer.fileFrames[0].payload.length).toBe(BLUETOOTH.plainFileChunkSize);
+		expect(printer.bluetoothFrames.every((frame) => frame.encryption === ENCRYPTION.none)).toBe(true);
+		expect(client.closed).toBe(false);
+		await client.close();
+	});
+
+	it('falls back to legacy on the same bridge session for a printer not added to Mi Home', async () => {
+		const options = await start(fakePlatform(), VERSION);
+		const session = await BridgeSession.connect(options);
+		const transport = await session.open(TEST_BLUETOOTH_MAC);
+		const wire = autoBluetoothWire();
+		const client = new PrinterClient(transport, { wire, timing: { rpcMs: 1000 } });
+		expect(isNotActivatedRefusal(await client.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
+		wire.useLegacy(TEST_BLUETOOTH_MAC);
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(options.platform.opens).toHaveLength(1);
+		expect(options.platform.printer!.bluetoothFrames.map((frame) => frame.encryption)).toEqual([0, 2]);
 		await client.close();
 	});
 
