@@ -187,7 +187,8 @@ The reverse engineering behind both is in private research notes, not in this re
 | The app's own plaintext flow | **verified live** through the bridge 0.2.0 on macOS (Chrome): detected without an address, status, and a printed photo (318 frames) |
 | The app with a 0.1.x bridge | **verified live** on macOS: it stays on the legacy path and connects |
 | The one-mode-per-connection rule and the plaintext refusal format | **verified live** on a printer added to Mi Home, read-only, through the bridge's macOS helper (above) |
-| The app's plaintext flow over Web Serial (Android, Windows, Linux); reconnecting for legacy after -8201 | not yet tried on hardware (the test printer is added to Mi Home, so it never refuses the plaintext probe) |
+| The bridge reconnect (plaintext probe link closed, a new session opens a fresh link in legacy) | **verified live** through the bridge 0.2.0 on macOS, read-only: the new session got the printer on its first open, about 1.2 s after the probe link closed, and legacy `mixed_status` answered on it. The app's own client restructured around it then connected in plaintext as before |
+| The app's plaintext flow over Web Serial (Android, Windows, Linux); the -8201 trigger for the reconnect | not yet tried on hardware (the test printer is added to Mi Home, so it never refuses the plaintext probe) |
 | The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
 | Web Serial on macOS | **cannot work** with this printer, in Chrome or Firefox 162 (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
@@ -423,5 +424,5 @@ photos and no device identifiers.
   bridge or a 0.2.0 prerelease).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
-  flow over Web Serial, the reconnect for legacy after -8201 (on a printer not added to Mi
-  Home), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
+  flow over Web Serial, the -8201 trigger for the legacy reconnect (on a printer not added to
+  Mi Home; the reconnect itself was checked through the bridge), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
