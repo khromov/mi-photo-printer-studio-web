@@ -29,6 +29,7 @@ import {
 	parseLinkPacket,
 	parseLinkParams,
 	parseParams,
+	readBluetoothAddress,
 	sessionOfType,
 	startSessionParams,
 	stopSessionParams,
@@ -224,6 +225,34 @@ describe('iAP2 control messages', () => {
 			'com.hannto.mint (9)',
 			'(unreadable)'
 		]);
+	});
+});
+
+describe("the printer's Bluetooth address in its identification", () => {
+	const text = (value: string) => new TextEncoder().encode(`${value}\0`);
+	const transport = (address?: Uint8Array) =>
+		[
+			17,
+			encodeParams([
+				[0, Uint8Array.of(0, 1)],
+				[1, text('BT-Transport')],
+				[2, new Uint8Array(0)],
+				...(address ? [[3, address] as const] : [])
+			])
+		] as const;
+	const bytes = Uint8Array.of(0xda, 0x7e, 0x3c, 0x95, 0xb1, 0x46); // TEST_BLUETOOTH_MAC, display order
+
+	it('takes group 17, sub-parameter 3: six raw bytes in display order', () => {
+		expect(readBluetoothAddress([[0, text('Test printer')], transport(bytes)])).toEqual({ address: bytes });
+	});
+
+	it('says why when it is missing or malformed', () => {
+		expect(readBluetoothAddress([[0, text('Test printer')]])).toEqual({ problem: 'no Bluetooth transport component in the identification' });
+		expect(readBluetoothAddress([transport()])).toEqual({ problem: 'no Bluetooth address in the transport component' });
+		expect(readBluetoothAddress([transport(bytes.subarray(0, 5))])).toEqual({ problem: 'a Bluetooth address of 5 bytes, not 6' });
+		expect(readBluetoothAddress([transport(text('DA:7E:3C:95:B1:46'))])).toMatchObject({ problem: expect.stringMatching(/18 bytes, not 6/) });
+		expect(readBluetoothAddress([transport(new Uint8Array(6))])).toEqual({ problem: 'a Bluetooth address that is all zeros or all ones' });
+		expect(readBluetoothAddress([[17, Uint8Array.of(0, 9, 0, 3, 1)]])).toEqual({ problem: 'no Bluetooth address in the transport component' });
 	});
 });
 

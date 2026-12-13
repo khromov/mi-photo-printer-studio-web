@@ -91,6 +91,15 @@ export const IDENTIFICATION_EA_PROTOCOL = 10;
 export const EA_PROTOCOL_ID = 0;
 export const EA_PROTOCOL_NAME = 1;
 
+/**
+ * IdentificationInformation: the group describing the accessory's Bluetooth transport
+ * component. On the 1S: 0 the component id (u16), 1 its name ("BT-Transport"), 2 empty, and 3
+ * the printer's Bluetooth address, 6 raw bytes in display order (the first octet first), the
+ * same as `mac` in its device_info.
+ */
+export const IDENTIFICATION_BLUETOOTH_TRANSPORT = 17;
+export const BLUETOOTH_TRANSPORT_ADDRESS = 3;
+
 /** The External Accessory session id in front of every EA payload. */
 export const EA_SESSION_ID_LENGTH = 2;
 
@@ -507,6 +516,34 @@ export function listExternalAccessoryProtocols(params: readonly Iap2Param[]): st
 		}
 	}
 	return names;
+}
+
+/**
+ * From IdentificationInformation's parameters: the accessory's Bluetooth address (group 17,
+ * sub-parameter 3), as the 6 bytes in display order, or why it could not be read. The legacy
+ * path's key is made from it (hannto.ts, deriveLegacyKey).
+ */
+export function readBluetoothAddress(
+	params: readonly Iap2Param[]
+): { address: Uint8Array<ArrayBuffer> } | { problem: string } {
+	const groups = params.filter(([id]) => id === IDENTIFICATION_BLUETOOTH_TRANSPORT);
+	if (groups.length === 0) return { problem: 'no Bluetooth transport component in the identification' };
+	for (const [, data] of groups) {
+		let group: Iap2Param[];
+		try {
+			group = parseParams(data);
+		} catch {
+			continue;
+		}
+		const address = group.find(([sub]) => sub === BLUETOOTH_TRANSPORT_ADDRESS)?.[1];
+		if (!address) continue;
+		if (address.length !== 6) return { problem: `a Bluetooth address of ${address.length} bytes, not 6` };
+		if (address.every((byte) => byte === 0) || address.every((byte) => byte === 0xff)) {
+			return { problem: 'a Bluetooth address that is all zeros or all ones' };
+		}
+		return { address: address.slice() };
+	}
+	return { problem: 'no Bluetooth address in the transport component' };
 }
 
 /** StartExternalAccessoryProtocolSession's parameters: protocol id u8 (0), session id u16 (1). */

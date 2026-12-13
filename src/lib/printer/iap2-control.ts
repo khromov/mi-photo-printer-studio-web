@@ -12,8 +12,9 @@
  * The certificate and the challenge response prove the accessory to an iPhone; this app has no
  * use for that and checks neither (it only notes their sizes): the printer is the one the user
  * picked. The protocol id is taken from the identification by name (`com.hannto.mint`), never
- * assumed. Identification also carries the printer's address and serial-like strings, so none
- * of its content is logged beyond the protocol names.
+ * assumed, and so is the printer's Bluetooth address (the Bluetooth transport component), which
+ * keys the legacy path on this route. Identification also carries serial-like strings, so none
+ * of its content is logged beyond the protocol names, and the address is never logged.
  *
  * Every message sent here is on the floor's allowlist (IAP2_DEVICE_MESSAGES in guard.ts),
  * which the link enforces on every packet. This class keeps the floor told which protocol id
@@ -26,6 +27,7 @@ import {
 	encodeControlMessage,
 	findExternalAccessoryProtocol,
 	listExternalAccessoryProtocols,
+	readBluetoothAddress,
 	startSessionParams,
 	stopSessionParams,
 	type ControlMessage,
@@ -49,6 +51,9 @@ export interface Iap2Accessory {
 	responseBytes: number;
 	/** Every External Accessory protocol offered, as "name (id)". */
 	protocols: string[];
+	/** The printer's Bluetooth address ("AA:BB:CC:DD:EE:FF"), or null with the reason. */
+	address: string | null;
+	addressProblem: string | null;
 }
 
 const NAMES = new Map<number, string>(Object.entries(MESSAGE).map(([name, id]) => [id, name]));
@@ -122,16 +127,22 @@ export class Iap2Control {
 		}
 		await this.#send(MESSAGE.identificationAccepted);
 		this.#link.floor.eaProtocolId = protocolId;
+		const found = readBluetoothAddress(identification.params);
+		const address =
+			'address' in found ? [...found.address].map((byte) => byte.toString(16).padStart(2, '0')).join(':').toUpperCase() : null;
 		this.#log(
 			`authentication: certificate ${dataBytes(certificate)} bytes, challenge response ${dataBytes(response)} bytes ` +
-				`(neither checked); identification offers ${protocols.join(', ')}`
+				`(neither checked); identification offers ${protocols.join(', ')}` +
+				(address ? " and names the printer's Bluetooth address" : `, but no usable Bluetooth address (${(found as { problem: string }).problem})`)
 		);
 		await new Promise((resolve) => setTimeout(resolve, settleMs));
 		return {
 			protocolId,
 			certificateBytes: dataBytes(certificate),
 			responseBytes: dataBytes(response),
-			protocols
+			protocols,
+			address,
+			addressProblem: 'problem' in found ? found.problem : null
 		};
 	}
 

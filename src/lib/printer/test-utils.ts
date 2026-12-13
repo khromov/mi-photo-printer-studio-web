@@ -43,13 +43,16 @@ import {
 	legacyRc4,
 	parseFrame,
 	parseFrames,
+	parseMac,
 	type Frame
 } from './hannto';
 import {
+	BLUETOOTH_TRANSPORT_ADDRESS,
 	ControlReader,
 	EA_PROTOCOL_ID,
 	EA_PROTOCOL_NAME,
 	IAP2_DETECT,
+	IDENTIFICATION_BLUETOOTH_TRANSPORT,
 	IDENTIFICATION_EA_PROTOCOL,
 	Iap2Reader,
 	LINK_CONTROL,
@@ -558,6 +561,13 @@ export interface FakeAccessoryOptions {
 	params?: Partial<LinkParams>;
 	/** External Accessory protocols offered in the identification. Default: the 1S's one. */
 	protocols?: { id: number; name: string }[];
+	/**
+	 * The address in the identification's Bluetooth transport component (17, sub-parameter 3),
+	 * as the 1S sends it: 6 raw bytes in display order. Default: the printer's own
+	 * (TEST_BLUETOOTH_MAC, or `printer.bluetoothMac`); other bytes to send a wrong or malformed
+	 * one; null to leave the address out.
+	 */
+	bluetoothAddress?: Uint8Array | null;
 	/** Control messages (by id) the accessory never answers. */
 	ignoreControl?: number[];
 	/** Send control messages in packets of at most this many bytes, to test reassembly. */
@@ -616,9 +626,11 @@ function filler(length: number): Uint8Array<ArrayBuffer> {
  * An iAP2 accessory in front of a FakePrinter: the 1S's Apple accessory channel (RFCOMM 22) as
  * seen live, one instance per opened channel. It sends the detect, proposes the 1S's link, takes
  * the device side's authentication and identification (offering `com.hannto.mint` as protocol
- * 5), and once the External Accessory session is started passes the Hannto frames inside it to
- * the printer, wrapping the printer's replies the same way. The printer behind it keeps its mode
- * lock: the first frame fixes plaintext or legacy for the channel.
+ * 5 and naming the printer's Bluetooth address, as the 1S does), and once the External
+ * Accessory session is started passes the Hannto frames inside it to the printer, wrapping the
+ * printer's replies the same way. One printer per channel, so the mode lock goes with the link,
+ * as live: the first frame fixes plaintext or legacy for the channel, and stopping and starting
+ * the session again does not undo it.
  *
  * It holds the host to what the 1S needs and records every slip in `violations`: valid
  * checksums, packets within 960 bytes, in-order sequence numbers, a SYN+ACK that echoes the
@@ -868,11 +880,22 @@ export class FakeAccessory {
 
 	#identification(): Iap2Param[] {
 		const text = (value: string) => encoder.encode(`${value}\0`);
+		const address =
+			this.#options.bluetoothAddress === undefined
+				? parseMac(this.#options.printer?.bluetoothMac ?? TEST_BLUETOOTH_MAC)
+				: this.#options.bluetoothAddress;
+		const transport: Iap2Param[] = [
+			[0, Uint8Array.of(0x00, 0x01)],
+			[1, text('BT-Transport')],
+			[2, new Uint8Array(0)],
+			...(address ? [[BLUETOOTH_TRANSPORT_ADDRESS, address] as const] : [])
+		];
 		return [
 			[0, text('Test printer')],
 			[1, text('TEST-1S')],
 			[2, text('Test')],
 			[3, text('0000000000')],
+			[IDENTIFICATION_BLUETOOTH_TRANSPORT, encodeParams(transport)],
 			...this.protocols.map(
 				({ id, name }) =>
 					[
