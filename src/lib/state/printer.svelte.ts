@@ -5,9 +5,11 @@
  * Two links: USB (WebUSB) and Bluetooth, reached either through the Pocket Print bridge on this
  * computer (the address comes from the pairing) or, where the browser can open the port,
  * directly through Web Serial: the printer's serial port, or on a Mac (Chrome, Edge) its Apple
- * accessory channel through iAP2. Over Bluetooth a printer added to the Mi Home app takes
- * plaintext and needs no address; one that was not needs the legacy, address-keyed path (see
- * `connectBluetooth`). The same client and allowlist serve all of them.
+ * accessory channel through iAP2. On the serial port and through the bridge, a printer added to
+ * the Mi Home app takes plaintext and needs no address, and one that was not needs the legacy,
+ * address-keyed path; on the Mac's route every printer uses the legacy path, keyed from the
+ * address the printer names there (see `connectBluetooth`). The same client and allowlist serve
+ * all of them.
  */
 import {
 	isNotActivatedRefusal,
@@ -130,6 +132,14 @@ const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
 
 /**
+ * Why the Mac's direct route did not work when the printer refused its first command (-8201).
+ * The user typed no address there, so the general advice ("check the address") does not apply:
+ * the bridge, which the app tries next, connects to every 1S.
+ */
+const REFUSED_DIRECT =
+	"The printer refused the direct connection's first command (-8201). The Pocket Print bridge connects to every 1S instead.";
+
+/**
  * Right after the Mac's direct route tried the port, how often a refused bridge open is tried
  * again. Each refusal took about 3.5 s live; one retry was not always enough.
  */
@@ -245,7 +255,8 @@ export class Printer {
 	readonly directBluetooth = $derived(this.bluetoothSupported && !this.isMac);
 	/**
 	 * On a Mac in Chromium: try the printer's Apple accessory channel (iAP2) directly before the
-	 * bridge. Firefox's Web Serial on macOS reaches a port that passes no bytes, so not there.
+	 * bridge, on the legacy path for every printer. Firefox's Web Serial on macOS reaches a port
+	 * that passes no bytes, so not there.
 	 */
 	readonly accessoryBluetooth = $derived(this.bluetoothSupported && this.isMac && this.isChromium);
 	/** Some Bluetooth route exists: the panel offers "Connect over Bluetooth". */
@@ -408,15 +419,15 @@ export class Printer {
 	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
 	 * its service lookup lands on the printer's Apple accessory channel), first try the
 	 * printer's serial port directly; no address is needed for that. On a Mac in Chrome or Edge,
-	 * first try that Apple accessory channel instead, through iAP2, on the legacy path with the
-	 * address the printer names there (`#connectAccessory`). If the
-	 * chooser is closed without a port, the port does not open, or the printer does not answer
-	 * through it, fall back to the Pocket Print bridge on this computer, which finds the printer
-	 * from its pairing. `bridgeHelp` asks the user to start the bridge only when it was needed
-	 * and is not running.
+	 * first try that Apple accessory channel instead, through iAP2 (`#connectAccessory`): legacy
+	 * from the first frame, keyed from the address the printer names there (or, failing that, one
+	 * an earlier connection proved; with neither, plaintext). If the chooser is closed without a
+	 * port, the port does not open, or the printer does not answer through it, fall back to the
+	 * Pocket Print bridge on this computer, which finds the printer from its pairing.
+	 * `bridgeHelp` asks the user to start the bridge only when it was needed and is not running.
 	 *
-	 * Once a link is open, the path is detected (`#attachBluetooth`): `device_info` in plaintext
-	 * first. A printer added to the Mi Home app answers it, and the connection stays plaintext.
+	 * On the serial port and through the bridge, once a link is open the path is detected
+	 * (`#attachBluetooth`): `device_info` in plaintext first. A printer added to the Mi Home app answers it, and the connection stays plaintext.
 	 * One that was not answers `event.rpt_err` -8201. If the address is known (the bridge's
 	 * pairing, remembered, from USB, or typed), the app then closes that link and opens a fresh
 	 * one for legacy (the printer fixes each link's mode with its first frame), and so it does
@@ -576,7 +587,10 @@ export class Printer {
 			transport = await Iap2Transport.open(port, {
 				timing: this.#iap2Timing,
 				log: (text) => this.#note(text),
-				onStep: (step) => (this.connectStep = ACCESSORY_STEP[step])
+				onStep: (step) => (this.connectStep = ACCESSORY_STEP[step]),
+				// Saved only after a connection worked, so a proven one; used only if the printer's
+				// identification names no usable address.
+				rememberedAddress: loadMac() || null
 			});
 		} catch (error) {
 			const stage = error instanceof Iap2Error ? error.stage : 'setup';
@@ -608,27 +622,35 @@ export class Printer {
 		this.connectStep = ACCESSORY_STEP.checking;
 		// Set before the client is attached, so a link lost the moment it is connected is still
 		// reported as this route's (with the restart hint).
+		const { address, addressSource } = transport;
 		this.#accessoryPort = port;
 		this.bluetoothRoute = 'direct';
-		this.bluetoothPath = 'legacy';
+		this.bluetoothPath = address === null ? 'plain' : 'legacy';
 		try {
-			// mixed_status first, as on the legacy path elsewhere; a -8201 here means the key or the
-			// request was refused, which the bridge may still get past.
-			await this.#attach(transport, iap2WireFormat(transport.address));
+			// mixed_status first. A -8201 here means the key (legacy) or plaintext (a printer not
+			// added to Mi Home) was refused: the bridge may still get through.
+			await this.#attach(transport, iap2WireFormat(address));
 		} catch (error) {
 			// #attach closed the transport, and with it the port.
 			this.#accessoryPort = null;
 			this.bluetoothRoute = null;
 			this.bluetoothPath = null;
-			return this.#accessoryFailed(describeConnectFailure(error, 'bluetooth'), { triedPort: true });
+			// The refusal itself is in the wire log (the printer's event.rpt_err).
+			const reason = isNotActivatedRefusal(error) ? REFUSED_DIRECT : describeConnectFailure(error, 'bluetooth');
+			return this.#accessoryFailed(reason, { triedPort: true });
 		}
-		this.#note(
-			"connected over Bluetooth directly (Web Serial, iAP2 on the printer's accessory channel, legacy path, " +
-				'with the address from its identification)'
-		);
-		// The address worked: remember it, as the other routes do.
-		this.bluetoothMac = transport.address;
-		saveMac(transport.address);
+		const how =
+			address === null
+				? 'plaintext, with no address named or remembered'
+				: `legacy path, with the address ${addressSource === 'identification' ? 'from its identification' : 'remembered from an earlier connection'}`;
+		this.#note(`connected over Bluetooth directly (Web Serial, iAP2 on the printer's accessory channel, ${how})`);
+		if (address !== null) {
+			// The address worked: remember it, as the other routes do (it replaces a stale one).
+			this.bluetoothMac = address;
+			saveMac(address);
+		} else {
+			this.#rememberReportedMac();
+		}
 		return { kind: 'connected' };
 	}
 

@@ -171,7 +171,8 @@ describe('the control session', () => {
 
 describe('sending', () => {
 	it('splits nothing itself: each payload is one packet, sequence numbers counting on from the SYN+ACK', async () => {
-		const { accessory, link } = await ready();
+		// A resend timeout a busy test machine cannot trip: this test counts packets.
+		const { accessory, link } = await ready({}, { retransmitMs: 1000 });
 		const before = accessory.hostDataPackets.length;
 		const frame = new Uint8Array(1014);
 		frame.set([0x7e, 0x64]);

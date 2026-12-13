@@ -21,9 +21,12 @@
  * One wire per link, never both: the printer fixes each RFCOMM connection's mode with the
  * first frame it gets on it (plaintext or legacy) and refuses every frame of the other kind
  * on that connection, with a plaintext `event.rpt_err` -8201. A fresh connection starts over.
- * Which path a printer takes is found by probing in plaintext on one link and, if that fails,
- * opening a fresh link for legacy (printer.svelte.ts). A printer that was never added to Mi
- * Home refuses the probe with -8201 (`isNotActivatedRefusal`).
+ * On the serial port and through the bridge, which path a printer takes is found by probing in
+ * plaintext on one link and, if that fails, opening a fresh link for legacy (printer.svelte.ts);
+ * a printer that was never added to Mi Home refuses the probe with -8201
+ * (`isNotActivatedRefusal`). On the Mac's iAP2 route a fresh link means restarting Chrome, so
+ * there is no probe: legacy from the first frame, keyed from the address the printer names in
+ * its iAP2 identification (iap2-transport.ts).
  *
  * Verified on a real 1S (firmware 2.1.2_0015): status, device info and printing a photo on
  * both paths (macOS, through the bridge's RFCOMM helper), and on the legacy path from the app

@@ -43,20 +43,21 @@ function jpeg(size: number): Uint8Array {
 	return data;
 }
 
-async function open(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2Timing> = {}) {
+async function open(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2Timing> = {}, rememberedAddress?: string) {
 	const mock = fakeAccessoryPort(options);
 	const log: string[] = [];
 	const steps: string[] = [];
 	const transport = await Iap2Transport.open(mock.port as unknown as SerialPortLike, {
 		timing: { ...FAST_IAP2, ...timing },
 		log: (text) => log.push(text),
-		onStep: (step) => steps.push(step)
+		onStep: (step) => steps.push(step),
+		rememberedAddress
 	});
 	return { ...mock, accessory: mock.accessories[0], transport, log, steps };
 }
 
-async function connect(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2Timing> = {}) {
-	const opened = await open(options, timing);
+async function connect(options: FakeAccessoryPortOptions = {}, timing: Partial<Iap2Timing> = {}, rememberedAddress?: string) {
+	const opened = await open(options, timing, rememberedAddress);
 	const client = new PrinterClient(opened.transport, {
 		wire: iap2WireFormat(opened.transport.address),
 		timing: FAST_CLIENT,
@@ -92,15 +93,42 @@ describe('opening the iAP2 route', () => {
 	it.each([
 		['no address', null, /no Bluetooth address in the transport component/],
 		['a 5-byte address', Uint8Array.of(0xda, 0x7e, 0x3c, 0x95, 0xb1), /a Bluetooth address of 5 bytes, not 6/],
-		['an address of zeros', new Uint8Array(6), /all zeros or all ones/]
-	])('identification with %s: stage "setup", no session started, port closed', async (_case, bluetoothAddress, reason) => {
-		const { accessories, calls, error } = await openError({ accessory: { bluetoothAddress } });
-		expect(error).toMatchObject({ stage: 'setup', code: 'transport', portOpened: true });
-		expect((error as Error).message).toMatch(reason);
-		expect((error as Error).message).toMatch(/did not name a usable Bluetooth address on its accessory link/);
-		expect(accessories[0].ea).toBeNull();
-		expect(accessories[0].frames).toEqual([]);
-		expect(calls.closes).toBe(1);
+		['an address of all ones', new Uint8Array(6).fill(0xff), /all zeros or all ones/]
+	])('identification with %s and nothing remembered: plaintext from the first frame (the link has no mode yet)', async (_case, bluetoothAddress, reason) => {
+		const { accessory, client, log, transport } = await connect({ accessory: { bluetoothAddress } });
+		expect(transport.address).toBeNull();
+		expect(transport.addressSource).toBeNull();
+		expect(log.some((line) => reason.test(line) && /none is remembered; plaintext, which a printer added to Mi Home takes/.test(line))).toBe(true);
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(accessory.frames.map(({ frame }) => frame.encryption)).toEqual([ENCRYPTION.none]);
+		// The link is plaintext now: the floor refuses legacy frames on it.
+		await expect(transport.send(legacyStatus(9))).rejects.toMatchObject({ code: 'forbidden' });
+		await transport.close();
+	});
+
+	it('…the same printer not added to Mi Home refuses that plaintext (-8201), which sends the app to the bridge', async () => {
+		const { client, transport } = await connect({ accessory: { bluetoothAddress: null, printer: { activated: false } } });
+		const error = await client.getStatus().catch((caught: unknown) => caught);
+		expect(isNotActivatedRefusal(error)).toBe(true);
+		await transport.close();
+	});
+
+	it('no usable address named, but one remembered from an earlier connection: legacy with that one', async () => {
+		const { accessory, client, log, transport } = await connect({ accessory: { bluetoothAddress: null, printer: { activated: false } } }, {}, TEST_BLUETOOTH_MAC.toLowerCase());
+		expect(transport.address).toBe(TEST_BLUETOOTH_MAC);
+		expect(transport.addressSource).toBe('remembered');
+		expect(log.some((line) => /the legacy path goes with the address remembered from an earlier connection/.test(line))).toBe(true);
+		expect(log.join('\n')).not.toContain(TEST_BLUETOOTH_MAC);
+		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+		expect(accessory.frames.map(({ frame }) => frame.encryption)).toEqual([ENCRYPTION.legacyRc4]);
+		await transport.close();
+	});
+
+	it('the address the printer names wins over a remembered one', async () => {
+		const { transport } = await open({}, {}, '02:11:22:33:44:55');
+		expect(transport.address).toBe(TEST_BLUETOOTH_MAC);
+		expect(transport.addressSource).toBe('identification');
+		await transport.close();
 	});
 
 	it('tries a failed first open once more at once, as macOS needs', async () => {
@@ -143,7 +171,8 @@ describe('opening the iAP2 route', () => {
 
 describe('printing over iAP2', () => {
 	it('prints on the legacy path: print_job channel 16, one 918-byte frame per packet, the frames numbered, the image intact', async () => {
-		const { accessory, client, log, transport } = await connect({}, { fileFrameIntervalMs: 15 });
+		// A resend timeout a busy test machine cannot trip: this test counts packets.
+		const { accessory, client, log, transport } = await connect({}, { fileFrameIntervalMs: 15, retransmitMs: 1000 });
 		// Legacy from the first frame: status first, as the app's connect does.
 		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
 		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });

@@ -646,7 +646,7 @@ function macChrome(browserName = 'Chrome') {
 
 /** What Iap2Transport.open gives: a link to the test printer, with the address it named. */
 function accessoryLink(options: FakePrinterOptions = {}, address = TEST_BLUETOOTH_MAC) {
-	return Object.assign(fakePrinter({ activated: true, ...options }), { address });
+	return Object.assign(fakePrinter({ activated: true, ...options }), { address, addressSource: 'identification' as const });
 }
 
 /**
@@ -760,32 +760,89 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		runningBridge([PAIRED], { printer: { activated: true } });
 		await current.connectBluetooth();
 		expect(links[0].closed).toBe(true);
-		// One request, refused; plaintext is never tried on this route.
+		// One request, refused; plaintext is never tried on that link.
 		expect(encryptions(links[0])).toEqual([ENCRYPTION.legacyRc4]);
 		expect(current.connection).toBe('connected');
 		expect(current.bluetoothRoute).toBe('bridge');
-		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: The printer rejected mixed_status: .*-8201.*Trying the bridge/)).toBe(true);
+		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: The printer refused the direct connection's first command \(-8201\)\..*Trying the bridge/)).toBe(true);
 	});
 
-	it('no usable address in the printer\'s identification: the bridge, saying why', async () => {
+	it('…and with no bridge running, a refused address is not remembered: the proven one stays', async () => {
+		const stored = rememberedStorage({ [MAC_STORAGE_KEY]: TEST_BLUETOOTH_MAC });
 		current = macChrome();
-		serial.granted = serialPort();
-		iap2.open.mockRejectedValue(
-			new Iap2Error(
-				'setup',
-				'transport',
-				'The printer did not name a usable Bluetooth address on its accessory link (no Bluetooth address in the transport component), which the direct connection needs. Nothing was printed.'
-			)
+		accessoryLinks({}, OTHER_MAC);
+		bridgeNotRunning();
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.bridgeHelp).toBe(true);
+		// The user typed no address on this route: the advice is the bridge, not "check the address".
+		expect(current.message).toMatch(
+			/^Could not connect directly\. The printer refused the direct connection's first command \(-8201\)\. The Pocket Print bridge connects to every 1S instead\./
 		);
-		runningBridge();
+		expect(current.message).not.toMatch(/check the address/);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
+		expect(current.bluetoothMac).not.toBe(OTHER_MAC);
+	});
+
+	it('a direct connection that works replaces a stale remembered address', async () => {
+		const stored = rememberedStorage({ [MAC_STORAGE_KEY]: OTHER_MAC });
+		current = macChrome();
+		accessoryLinks();
 		await current.connectBluetooth();
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	/** The real iAP2 transport over a mock port whose printer names no usable address. */
+	async function noAddressNamed(printer: FakePrinterOptions = {}) {
+		const actual = await vi.importActual<typeof import('../printer/iap2-transport')>('../printer/iap2-transport');
+		iap2.open.mockImplementation(actual.Iap2Transport.open);
+		const mock = fakeAccessoryPort({ accessory: { bluetoothAddress: null, printer } });
+		serial.granted = mock.port;
+		return mock;
+	}
+
+	it('no address named, a proven one remembered: legacy with that one, still directly', async () => {
+		const stored = rememberedStorage({ [MAC_STORAGE_KEY]: TEST_BLUETOOTH_MAC });
+		const mock = await noAddressNamed({ activated: false });
+		current = macChrome();
+		await current.connectBluetooth();
+		expect(bridge.connect).not.toHaveBeenCalled();
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(mock.accessories[0].frames.every(({ frame }) => frame.encryption === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(logged(current, /legacy path, with the address remembered from an earlier connection/)).toBe(true);
+		// The app's own notes never name the address (the printer's device_info reply does).
+		expect(current.log.some((entry) => entry.dir === 'note' && entry.text.includes(TEST_BLUETOOTH_MAC))).toBe(false);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('no address named or remembered: plaintext, directly, for a printer added to Mi Home', async () => {
+		const stored = rememberedStorage();
+		const mock = await noAddressNamed();
+		current = macChrome();
+		await current.connectBluetooth();
+		expect(bridge.connect).not.toHaveBeenCalled();
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(current.bluetoothPath).toBe('plain');
+		expect(mock.accessories[0].frames.every(({ frame }) => frame.encryption === ENCRYPTION.none)).toBe(true);
+		expect(logged(current, /plaintext, with no address named or remembered/)).toBe(true);
+		// The printer's own device_info fills the gap, for a later connection.
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('no address named or remembered, a printer not added to Mi Home: plaintext refused, then the bridge', async () => {
+		rememberedStorage();
+		const mock = await noAddressNamed({ activated: false });
+		runningBridge();
+		current = macChrome();
+		await current.connectBluetooth();
+		expect(mock.accessories[0].frames.map(({ frame }) => frame.encryption)).toEqual([ENCRYPTION.none]);
+		expect(current.connection).toBe('connected');
 		expect(current.bluetoothRoute).toBe('bridge');
-		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: The printer did not name a usable Bluetooth address/)).toBe(true);
-		// The port was opened: not tried again this run.
-		await current.disconnect();
-		runningBridge();
-		await current.connectBluetooth();
-		expect(iap2.open).toHaveBeenCalledTimes(1);
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(logged(current, /direct Bluetooth \(iAP2\) did not work: .*-8201.*Trying the bridge/)).toBe(true);
 	});
 
 	it('a printer that does not answer: the bridge', async () => {
@@ -1099,20 +1156,31 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		iap2.open.mockImplementation(actual.Iap2Transport.open);
 		const mock = fakeAccessoryPort({ failOpens: 1 });
 		serial.granted = mock.port;
+		const stored = rememberedStorage();
 		current = macChrome();
 		await current.connectBluetooth();
 		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(current.bluetoothPath).toBe('legacy');
 		expect(current.status).toEqual(SAMPLE_STATUS);
 		expect(mock.calls.opens).toBe(2);
 		expect(logged(current, /trying again at once/)).toBe(true);
+		// The address the printer named worked: remembered.
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
 
-		const image = jpeg(988 * 3 + 10);
+		const image = jpeg(892 * 3 + 10);
 		await current.print(async () => image);
 		expect(current.job.phase).toBe('finished');
 		const [accessory] = mock.accessories;
 		expect(accessory.printer.receivedImage).toEqual(image);
 		expect(accessory.violations).toEqual([]);
 		expect(accessory.ignoredFrames).toEqual([]);
+		// Legacy on the wire, print_job on channel 16, 918-byte file frames one per packet.
+		expect(accessory.frames.every(({ frame }) => frame.encryption === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(accessory.printer.commands.find((command) => command.method === 'print_job')?.params).toMatchObject({ channel: 16 });
+		const files = accessory.frames.filter(({ frame }) => frame.channel === 2);
+		expect(files.map(({ frame }) => frame.raw.length)).toEqual([918, 918, 918, 22 + 4 + 10]);
+		expect(files.every(({ packets }) => packets === 1)).toBe(true);
 
 		await current.disconnect();
 		expect(accessory.eaStops).toBe(1);

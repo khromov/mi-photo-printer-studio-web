@@ -4,8 +4,11 @@
  * iap2-control.ts) and carries ordinary Hannto frames in an External Accessory session
  * (`com.hannto.mint`). Legacy frames, from the first one: the printer names its own Bluetooth
  * address in its identification, which keys the legacy path, so every 1S works this way, added
- * to Mi Home or not, and nothing needs typing. The wire on top is `legacyWireFormat`
- * (iap2WireFormat below).
+ * to Mi Home or not, and nothing needs typing. Should the identification name no usable
+ * address, an address an earlier connection to the printer proved (the app's remembered one)
+ * keys it instead, and without that the link goes plaintext from its first frame, which a
+ * printer added to Mi Home takes (the link has no mode until then). The wire on top is
+ * `legacyWireFormat` or `plainWireFormat` to match (iap2WireFormat below).
  *
  * Why legacy only: the printer fixes the mode of the RFCOMM link with its first Hannto frame,
  * whatever the External Accessory session (seen live: plaintext first, then the session stopped
@@ -36,20 +39,23 @@
  *     file frame acknowledged slowly, or resent, doubles that interval for a while.
  *   - requests one at a time, which PrinterClient does anyway
  *
- * The floor: every frame passes `assertSafeBluetoothFrames` before it is wrapped, under the key
- * of the address the printer named and limited to legacy frames, so a plaintext frame is never
- * sent here; every packet then passes `assertSafeIap2Packet` in the link.
+ * The floor: every frame passes `assertSafeBluetoothFrames` before it is wrapped, limited to the
+ * link's path. On the legacy path that means type-2 frames only, and the JSON commands must
+ * decrypt under the key of the address in use; file frames are opaque image data there, checked
+ * for their shape (channel, encoding, split flag, size, arc_msg_sn) but not their key. On the
+ * plaintext path, type-0 frames only. Every packet then passes `assertSafeIap2Packet` in the
+ * link.
  *
  * Verified on a real 1S (firmware 2.1.2_0015, macOS 27, Chrome 159): the open retry, status
  * and device info, and a 1040 × 1560 photo printed at 300 ms and at 200 ms per file frame in
  * plaintext (209 frames, no resends), before the route went legacy-first; legacy status and
  * device info as the first frames inside the session, with the address from the identification.
  */
-import { legacyWireFormat } from './bluetooth';
+import { legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH, IAP2 } from './config';
 import { PrinterError } from './errors';
 import { assertSafeBluetoothFrames } from './guard';
-import { CHANNEL, deriveLegacyKey, parseFrames, type Frame } from './hannto';
+import { CHANNEL, deriveLegacyKey, normalizeMac, parseFrames, type Frame } from './hannto';
 import { eaChunkSize, encodeEaPayload, parseEaPayload } from './iap2';
 import { Iap2Control } from './iap2-control';
 import { Iap2Error, Iap2Link, type MessageResult } from './iap2-link';
@@ -72,15 +78,27 @@ export interface Iap2TransportOptions {
 	log?: (text: string) => void;
 	/** Progress through `open`, for the UI. */
 	onStep?: (step: Iap2Step) => void;
+	/**
+	 * The address a connection to this printer proved before (the app remembers it after one),
+	 * for the legacy path should the printer's identification name no usable address.
+	 */
+	rememberedAddress?: string | null;
 }
 
+/** Where the address keying the legacy path came from; null on the plaintext path. */
+export type Iap2AddressSource = 'identification' | 'remembered' | null;
+
 /**
- * The legacy wire for the printer with Bluetooth `address` (Iap2Transport.address), as the iAP2
+ * The wire for a link `Iap2Transport.open` set up: legacy for the printer with Bluetooth
+ * `address` (Iap2Transport.address), or plaintext when that is null. Either way as the iAP2
  * route needs it: one file frame per write (each is paced on its own) and `print_job` channel
- * 16, what the official plugin sends on iOS, i.e. over this path.
+ * 16, what the official plugin sends on iOS, i.e. over this route.
  */
-export function iap2WireFormat(address: string): WireFormat {
-	return legacyWireFormat(address, { framesPerWrite: 1, printJobChannel: IAP2.printJobChannel, commandLabel: 'iap2 legacy' });
+export function iap2WireFormat(address: string | null): WireFormat {
+	const options = { framesPerWrite: 1, printJobChannel: IAP2.printJobChannel };
+	return address === null
+		? plainWireFormat({ ...options, commandLabel: 'iap2 plain' })
+		: legacyWireFormat(address, { ...options, commandLabel: 'iap2 legacy' });
 }
 
 function describeError(error: unknown): string {
@@ -140,10 +158,17 @@ function average(values: readonly number[]): number {
 
 export class Iap2Transport implements Transport {
 	readonly port: SerialPortLike;
-	/** The printer's Bluetooth address, from its identification ("AA:BB:CC:DD:EE:FF"). */
-	address = '';
-	/** Its legacy key: the floor reads every frame with it. */
+	/**
+	 * The address keying the legacy path ("AA:BB:CC:DD:EE:FF"), or null on the plaintext path;
+	 * where it came from in `addressSource`. Decided once the printer has identified itself.
+	 */
+	address: string | null = null;
+	addressSource: Iap2AddressSource = null;
+	/** Its legacy key: the floor reads every command with it. */
 	#key: Uint8Array | null = null;
+	/** The path is decided (identification done): frames may be sent. */
+	#decided = false;
+	readonly #rememberedAddress: string | null;
 
 	readonly #timing: Iap2Timing;
 	readonly #log: (text: string) => void;
@@ -176,8 +201,9 @@ export class Iap2Transport implements Transport {
 	#image: ImageTransfer | null = null;
 	readonly #onDisconnect = () => this.#end(new Error('The Bluetooth serial port went away.'));
 
-	private constructor(port: SerialPortLike, timing: Iap2Timing, log: (text: string) => void) {
+	private constructor(port: SerialPortLike, timing: Iap2Timing, log: (text: string) => void, rememberedAddress: string | null) {
 		this.port = port;
+		this.#rememberedAddress = rememberedAddress;
 		this.#timing = timing;
 		this.#log = log;
 		this.#interval = timing.fileFrameIntervalMs;
@@ -195,8 +221,10 @@ export class Iap2Transport implements Transport {
 
 	/**
 	 * Open the port the user picked (once more at once if the first open fails), set up iAP2 on
-	 * it and start the External Accessory session for the print protocol. Sends no Hannto frame.
-	 * Throws an Iap2Error whose `stage` says how far it got; the port is closed again then.
+	 * it, decide the link's path (legacy with the address the printer names, else with
+	 * `rememberedAddress`, else plaintext: `address`, `addressSource`) and start the External
+	 * Accessory session for the print protocol. Sends no Hannto frame. Throws an Iap2Error whose
+	 * `stage` says how far it got; the port is closed again then.
 	 */
 	static async open(port: SerialPortLike, options: Iap2TransportOptions = {}): Promise<Iap2Transport> {
 		const timing: Iap2Timing = { ...IAP2.timing, ...options.timing };
@@ -208,7 +236,7 @@ export class Iap2Transport implements Transport {
 			throw new Iap2Error('open', 'transport', 'The Bluetooth serial port opened without streams. Nothing was sent.', undefined, true);
 		}
 		options.onStep?.('linking');
-		const transport = new Iap2Transport(port, timing, log);
+		const transport = new Iap2Transport(port, timing, log, normalizeMac(options.rememberedAddress ?? ''));
 		try {
 			await transport.#setUp();
 		} catch (error) {
@@ -242,8 +270,8 @@ export class Iap2Transport implements Transport {
 		// the frames wait their turn. Then the Bluetooth floor, before anything is wrapped: legacy
 		// frames under the key of the address the printer named, nothing else.
 		const bytes = data.slice();
-		if (!this.#key) throw new PrinterError('closed', 'The printer is not connected.');
-		assertSafeBluetoothFrames(bytes, this.#key, 'legacy');
+		if (!this.#decided) throw new PrinterError('closed', 'The printer is not connected.');
+		assertSafeBluetoothFrames(bytes, this.#key, this.address === null ? 'plaintext' : 'legacy');
 		this.#assertOpen();
 		const frames = parseFrames(bytes);
 		const run = this.#queue.then(async () => {
@@ -289,16 +317,25 @@ export class Iap2Transport implements Transport {
 		const control = new Iap2Control(this.#link, floor.controlSession as number, { timing: this.#timing, log: (text) => this.#log(`iap2: ${text}`) });
 		this.#control = control;
 		const accessory = await control.identify(IAP2.protocolName);
-		if (!accessory.address) {
-			throw new Iap2Error(
-				'setup',
-				'transport',
-				`The printer did not name a usable Bluetooth address on its accessory link (${accessory.addressProblem}), ` +
-					'which the direct connection needs. Nothing was printed.'
+		// The path for this link, decided before its first Hannto frame fixes the printer's mode.
+		if (accessory.address) {
+			this.address = accessory.address;
+			this.addressSource = 'identification';
+		} else if (this.#rememberedAddress) {
+			this.address = this.#rememberedAddress;
+			this.addressSource = 'remembered';
+			this.#log(
+				`iap2: the printer named no usable Bluetooth address (${accessory.addressProblem}); ` +
+					'the legacy path goes with the address remembered from an earlier connection'
+			);
+		} else {
+			this.#log(
+				`iap2: the printer named no usable Bluetooth address (${accessory.addressProblem}) and none is remembered; ` +
+					'plaintext, which a printer added to Mi Home takes'
 			);
 		}
-		this.address = accessory.address;
-		this.#key = deriveLegacyKey(accessory.address);
+		this.#key = this.address === null ? null : deriveLegacyKey(this.address);
+		this.#decided = true;
 		this.#eaSession = floor.eaSession;
 		this.#link.onSession(floor.eaSession as number, (payload) => this.#onEa(payload));
 		await control.startSession(accessory.protocolId, IAP2.eaSessionId);
