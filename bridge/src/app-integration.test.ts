@@ -140,7 +140,7 @@ describe('Bluetooth through the local bridge', () => {
 
 	it("passes on the bridge's reason when the printer cannot be reached", async () => {
 		const platform = fakePlatform();
-		platform.failNextOpen = 'The printer did not respond over Bluetooth (0xe00002d6). Is it switched on and awake?';
+		platform.failNextOpen = 'The printer did not respond over Bluetooth (0xe00002d6). Is it switched on?';
 		const session = await BridgeSession.connect(await start(platform));
 		await expect(session.open(TEST_BLUETOOTH_MAC)).rejects.toThrow(/did not respond over Bluetooth/);
 		session.close();

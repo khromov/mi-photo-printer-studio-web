@@ -34,7 +34,8 @@ this kind of Bluetooth. You can still load a photo and check the crop.
 
 ## How to use it
 
-1. Switch the printer on and wait for a **solid white LED**.
+1. Switch the printer on. Its light blinks blue while it waits for a connection and turns
+   solid white once connected.
 2. Connect it to your computer with the USB-C cable, open the app and press **Connect by
    USB**, then pick the printer in the browser's list.
 3. **Pick a photo**: drop it on the sheet or click to choose one. Drag it to adjust the crop,

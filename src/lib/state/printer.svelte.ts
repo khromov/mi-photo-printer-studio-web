@@ -120,12 +120,12 @@ function describe(error: unknown): string {
 function describeConnectFailure(error: unknown, link: Link): string {
 	if (link === 'bluetooth') {
 		if (isPrinterError(error, 'timeout')) {
-			return 'The printer did not answer over Bluetooth. Check that it is switched on and awake and that no other app or phone is connected to it.';
+			return 'The printer did not answer over Bluetooth. Check that it is switched on (its light blinks blue while it waits for a connection) and that no other app or phone is connected to it.';
 		}
 		return describe(error);
 	}
 	if (isPrinterError(error, 'timeout')) {
-		return 'The printer did not answer. Is it switched on (solid white LED)?';
+		return 'The printer did not answer. Is it switched on? Its light blinks blue while it waits for a connection.';
 	}
 	if (error instanceof DOMException && error.name === 'NetworkError') {
 		return `Could not claim the printer's USB interface (${error.message}) Another program or browser tab may be using it: close that, then connect again.`;

@@ -41,7 +41,8 @@ Live: <https://khromov.github.io/mi-photo-printer-studio-web/>
 - Chrome or Edge (any Chromium with WebUSB). Firefox and Safari have no WebUSB; the editor
   and preview still work there.
 - A secure context: `https://` or `http://localhost`.
-- Printer switched on (solid white LED), connected by USB-C. Only one program can claim the
+- Printer switched on (its light blinks blue while it waits for a connection and turns solid
+  white once connected), connected by USB-C. Only one program can claim the
   USB interface at a time, so close other tools first (or press **Disconnect** in the app to
   hand it back).
 - Tested path: macOS. On Windows the interface is printer-class, so the stock printer driver

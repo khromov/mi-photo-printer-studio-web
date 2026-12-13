@@ -130,7 +130,7 @@ export class BridgeSession {
 		const event = await this.#wait(
 			['opened', 'error', 'closed'],
 			this.#options.openTimeoutMs ?? 45000,
-			'Opening the Bluetooth connection took too long. Is the printer switched on and awake?'
+			'Opening the Bluetooth connection took too long. Is the printer switched on? Its light blinks blue while it waits for a connection.'
 		);
 		if (event.type !== 'opened') throw this.#failure(event);
 		const transport = new BridgeTransport(this.#ws, key, () => this.close());

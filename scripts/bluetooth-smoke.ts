@@ -103,7 +103,7 @@ async function live(bridge: string, mac: string, channel: number, plaintext: boo
 		child.kill();
 		console.log(
 			`the bridge did not open RFCOMM channel ${channel} within ${READY_TIMEOUT_MS / 1000} s; nothing was sent. ` +
-				'Is the printer switched on and awake (solid white LED), paired, and not connected to a phone?'
+				'Is the printer switched on (its light blinks blue while it waits for a connection), paired, and not connected to a phone?'
 		);
 		return false;
 	}
