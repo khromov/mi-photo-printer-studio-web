@@ -193,7 +193,8 @@ export const USB = {
  * either path: plaintext (encryption type 0, for a printer added to the Mi Home app) or legacy
  * (type 2, RC4 keyed from the address). Both verified on a real 1S (firmware 2.1.2_0015, macOS):
  * status, device info, and printing a photo with the values below, which come from Hannto's SDK
- * and the official 1S plugin. Web Serial cannot reach the print channel on macOS (see
+ * and the official 1S plugin. Web Serial cannot reach the print channel on macOS; there Chrome
+ * reaches the printer through its Apple accessory channel instead (IAP2 below; see
  * DEVELOPMENT.md, Bluetooth).
  */
 export const BLUETOOTH = {
@@ -223,6 +224,65 @@ export const BLUETOOTH = {
 	 * stops reading for a while mid-transfer. A dropped link is reported by the transport anyway.
 	 */
 	writeTimeoutMs: 45000
+} as const;
+
+/**
+ * The direct route on macOS (iap2*.ts): Chrome's Web Serial lands on the 1S's Apple accessory
+ * channel (RFCOMM 22), where the page plays the iPhone's side of iAP2 and sends plaintext
+ * Hannto frames inside an External Accessory session. Only for a printer added to Mi Home
+ * (plaintext); anything else goes through the bridge.
+ *
+ * The printer's External Accessory path is slower than its iAP2 link, and link-level ACKs do
+ * not hold it back: file frames sent about 95 ms apart (~10.6 KB/s) were acknowledged at first,
+ * then after about 70 frames the printer stopped acknowledging and dropped the channel (job
+ * aborted, no sheet used); about one frame a second printed fine. So every Hannto frame goes
+ * in packets of its own, the next only after the previous one is acknowledged plus
+ * `frameGapMs`, and file frames at most one per `fileFrameIntervalMs`.
+ */
+export const IAP2 = {
+	/** The External Accessory protocol the 1S offers for the print protocol. */
+	protocolName: 'com.hannto.mint',
+	/** The External Accessory session id this app starts (any u16; the device picks it). */
+	eaSessionId: 1,
+	/** `print_job` `channel` over iAP2: what the official plugin sends on iOS, i.e. over this path. */
+	printJobChannel: 16,
+	/** First packet sequence number of this side of the link (any byte; this one is proven). */
+	initialPsn: 0x2b,
+	timing: {
+		/** After the port opens: how long to wait for the printer's iAP2 detect, then its SYN. */
+		detectMs: 4000,
+		synMs: 4000,
+		/** How long to wait for the printer to acknowledge the SYN+ACK before carrying on anyway. */
+		synAckMs: 3000,
+		/** How long to wait for each control-session answer (certificate, identification, …). */
+		controlReplyMs: 6000,
+		/** Pause after identification, before the External Accessory session is started. */
+		settleMs: 300,
+		/**
+		 * Resend a packet the printer has not acknowledged after this long. Must stay above the
+		 * printer's own cumulative ACK timeout (1000 ms in its SYN), which lets it hold an ACK back.
+		 */
+		retransmitMs: 1500,
+		/** Give up on the link once one packet has been resent this often. */
+		maxRetransmissions: 6,
+		/**
+		 * After a frame is acknowledged, wait this long before the next one. Seen live: a request
+		 * within ~30 ms of the previous ACK can be dropped; 150 ms later it is answered.
+		 */
+		frameGapMs: 50,
+		/** File frames start at least this far apart (one 988-byte frame per 300 ms is ~3.3 KB/s). */
+		fileFrameIntervalMs: 300,
+		/**
+		 * A file frame acknowledged slower than `slowAckMs`, or resent, doubles the interval, up to
+		 * `maxFileFrameIntervalMs`; after `speedUpAfterFrames` prompt ones it halves again, down to
+		 * `fileFrameIntervalMs`.
+		 */
+		slowAckMs: 500,
+		maxFileFrameIntervalMs: 2000,
+		speedUpAfterFrames: 20,
+		/** On disconnect: how long stopping the External Accessory session may take. */
+		closeMs: 1000
+	}
 } as const;
 
 /** `print_job` parameters, as verified on hardware. `file_size` is added per job. */

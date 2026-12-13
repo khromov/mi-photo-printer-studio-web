@@ -14,6 +14,12 @@
  * (type 2) Hannto frames, JSON commands on channel 1 and image data on channel 2, and the
  * command inside (decrypted, for type 2) gets exactly the same checks.
  *
+ * On the iAP2 route (macOS), the transport checks every Hannto frame that way (plaintext only)
+ * before wrapping it, and the link runs every packet it writes through `assertSafeIap2Packet`:
+ * the detect sequence, a SYN+ACK that echoes the printer's own link parameters, bare ACKs,
+ * the few control-session messages in IAP2_DEVICE_MESSAGES, and External Accessory data on
+ * the app's own session. Nothing else.
+ *
  * This is a denylist, not the policy. The policy (which commands are sent at all) is the
  * allowlist in protocol.ts plus the `status: 'verified'` gate of the settings registry.
  */
@@ -28,6 +34,18 @@ import {
 	parseFrames,
 	type Frame
 } from './hannto';
+import {
+	EA_SESSION_ID_LENGTH,
+	IAP2_DETECT,
+	LINK_CONTROL,
+	MESSAGE,
+	describeControl,
+	encodeControlMessage,
+	parseControlMessage,
+	parseLinkPacket,
+	type ControlMessage,
+	type LinkPacket
+} from './iap2';
 
 export const DENYLIST =
 	/ota|upgrade|firmware|update|reset|factory|restore|erase|format|producttest|otp|i2c|calib|reboot|mfg|service_mode|engine_init|log_file|upload/i;
@@ -246,4 +264,141 @@ export function assertSafeBluetoothFrames(bytes: Uint8Array, key: Uint8Array | n
 	}
 	if (frames.length === 0) refuse('an empty Bluetooth write');
 	for (const frame of frames) assertBluetoothFrame(frame, key);
+}
+
+/* ---------------------------------------------------------------- iAP2 */
+
+/** What the iAP2 floor needs to know about the link it guards (iap2-link.ts keeps it current). */
+export interface Iap2FloorContext {
+	/** The printer's SYN payload once it arrived: the only payload a SYN+ACK may carry (an echo). */
+	synParams: Uint8Array | null;
+	/** The control and External Accessory session ids from those parameters. */
+	controlSession: number | null;
+	eaSession: number | null;
+	/** The printer's maximum packet length. */
+	maxPacketLength: number | null;
+	/** The External Accessory session id this app starts (IAP2.eaSessionId). */
+	eaSessionId: number;
+}
+
+interface Iap2ParamRule {
+	id: number;
+	length: number;
+	/** The parameter is the app's External Accessory session id (u16). */
+	isEaSession?: true;
+}
+
+/**
+ * The control-session messages the app may send on the iAP2 route, each with exactly these
+ * parameters, in this order. The app plays the iPhone's part and needs only this much of it:
+ * ask for the accessory's certificate and a challenge response (32 random bytes; the answers
+ * are never checked), report authentication as succeeded, start and accept identification,
+ * and start and stop the External Accessory session. Every other message is refused.
+ */
+export const IAP2_DEVICE_MESSAGES: ReadonlyMap<number, { name: string; params: readonly Iap2ParamRule[] }> =
+	new Map([
+		[MESSAGE.requestAuthenticationCertificate, { name: 'RequestAuthenticationCertificate', params: [] }],
+		[
+			MESSAGE.requestAuthenticationChallengeResponse,
+			{ name: 'RequestAuthenticationChallengeResponse', params: [{ id: 0, length: 32 }] }
+		],
+		[MESSAGE.authenticationSucceeded, { name: 'AuthenticationSucceeded', params: [] }],
+		[MESSAGE.startIdentification, { name: 'StartIdentification', params: [] }],
+		[MESSAGE.identificationAccepted, { name: 'IdentificationAccepted', params: [] }],
+		[
+			MESSAGE.startExternalAccessoryProtocolSession,
+			{
+				name: 'StartExternalAccessoryProtocolSession',
+				params: [
+					{ id: 0, length: 1 },
+					{ id: 1, length: 2, isEaSession: true }
+				]
+			}
+		],
+		[
+			MESSAGE.stopExternalAccessoryProtocolSession,
+			{ name: 'StopExternalAccessoryProtocolSession', params: [{ id: 0, length: 2, isEaSession: true }] }
+		]
+	]);
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function hex16(value: number): string {
+	return `0x${value.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+function assertAllowedIap2Control(payload: Uint8Array, context: Iap2FloorContext): void {
+	let message: ControlMessage;
+	try {
+		message = parseControlMessage(payload);
+	} catch {
+		refuse('a control-session packet that is not exactly one iAP2 control message');
+	}
+	const rule = IAP2_DEVICE_MESSAGES.get(message.id);
+	if (!rule) refuse(`iAP2 control message ${hex16(message.id)} (not on the iAP2 allowlist)`);
+	const shaped =
+		message.params.length === rule.params.length &&
+		message.params.every(([id, data], i) => {
+			const expected = rule.params[i];
+			if (id !== expected.id || data.length !== expected.length) return false;
+			return !expected.isEaSession || ((data[0] << 8) | data[1]) === context.eaSessionId;
+		}) &&
+		// Exactly the bytes these parameters encode to: nothing trailing, nothing hidden.
+		sameBytes(encodeControlMessage(message.id, message.params), payload);
+	if (!shaped) refuse(`${rule.name} with other parameters than the app sends`);
+}
+
+/**
+ * Throws a `forbidden` PrinterError unless `bytes` is exactly one of the writes the iAP2 route
+ * makes: the detect sequence; a SYN+ACK whose payload is the printer's own link parameters
+ * (`context.synParams`, so nothing is negotiated that the printer did not propose); a bare ACK;
+ * or one data packet (ACK flag, valid checksums, within the printer's maximum length) that
+ * holds either exactly one control message from IAP2_DEVICE_MESSAGES on the control session,
+ * or data for the app's own External Accessory session on that session. Never RST, EAK, SLP
+ * or a SYN of its own, and nothing before the printer has proposed the link.
+ *
+ * The External Accessory data is Hannto frames in pieces, which a single packet cannot show
+ * whole: the transport runs every frame through `assertSafeBluetoothFrames` (plaintext only)
+ * before it is split into packets.
+ */
+export function assertSafeIap2Packet(bytes: Uint8Array, context: Iap2FloorContext): void {
+	if (sameBytes(bytes, IAP2_DETECT)) return;
+	let packet: LinkPacket;
+	try {
+		packet = parseLinkPacket(bytes);
+	} catch (error) {
+		refuse(`a malformed iAP2 write (${error instanceof Error ? error.message : String(error)})`);
+	}
+	const { control, session, payload } = packet;
+	if (context.synParams === null) refuse('an iAP2 packet before the printer proposed the link');
+
+	if (control === (LINK_CONTROL.syn | LINK_CONTROL.ack)) {
+		if (session !== 0 || !sameBytes(payload, context.synParams)) {
+			refuse("an iAP2 SYN+ACK that does not echo the printer's link parameters");
+		}
+		return;
+	}
+	if (control !== LINK_CONTROL.ack) refuse(`an iAP2 ${describeControl(control)} packet (only SYN+ACK and ACK are sent)`);
+	if (payload.length === 0) {
+		if (session !== 0) refuse('a bare iAP2 ACK with a session id');
+		return;
+	}
+
+	if (context.maxPacketLength === null) refuse('iAP2 data before the link is set up');
+	if (bytes.length > context.maxPacketLength) {
+		refuse(`an iAP2 packet of ${bytes.length} bytes (the printer takes at most ${context.maxPacketLength})`);
+	}
+	if (session === context.controlSession) {
+		assertAllowedIap2Control(payload, context);
+		return;
+	}
+	if (session === context.eaSession) {
+		if (payload.length <= EA_SESSION_ID_LENGTH || ((payload[0] << 8) | payload[1]) !== context.eaSessionId) {
+			refuse("External Accessory data that is not for the app's own session");
+		}
+		return;
+	}
+	refuse(`iAP2 data on session ${session}`);
 }
