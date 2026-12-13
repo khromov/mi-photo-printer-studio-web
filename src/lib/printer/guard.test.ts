@@ -5,9 +5,12 @@ import {
 	DENIED_METHODS,
 	DENYLIST,
 	FIRMWARE_JOB_TYPE,
+	IAP2_DEVICE_MESSAGES,
 	assertNotDenylisted,
 	assertSafeFrame,
-	assertSafeBluetoothFrames
+	assertSafeBluetoothFrames,
+	assertSafeIap2Packet,
+	type Iap2FloorContext
 } from './guard';
 import {
 	CHANNEL,
@@ -24,8 +27,21 @@ import {
 	parseFrames,
 	type FrameFields
 } from './hannto';
+import {
+	IAP2_DETECT,
+	LINK_CONTROL,
+	MESSAGE,
+	encodeControlMessage,
+	encodeEaPayload,
+	encodeLinkPacket,
+	iap2Checksum,
+	parseLinkPacket,
+	startSessionParams,
+	stopSessionParams,
+	type Iap2Param
+} from './iap2';
 import { encodeDataPacket, encodeJsonCommand } from './protocol';
-import { TEST_BLUETOOTH_MAC } from './test-utils';
+import { ACCESSORY_SYN, TEST_BLUETOOTH_MAC } from './test-utils';
 
 const text = (value: string) => new TextEncoder().encode(value);
 const forbidden = expect.objectContaining({ code: 'forbidden' });
@@ -493,5 +509,213 @@ describe('Bluetooth floor (plaintext frames)', () => {
 		for (const bytes of [new Uint8Array(0), reserved, highBits, good.subarray(0, 30), new Uint8Array([...good, 0x00])]) {
 			expect(() => assertSafeBluetoothFrames(bytes, null)).toThrowError(forbidden);
 		}
+	});
+});
+
+describe('a Bluetooth link limited to one path', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const json = '{"method":"mixed_status","params":{},"id":1}';
+	const plain = buildPlainJsonFrame(json, 1);
+	const legacy = buildLegacyJsonFrame(json, key, 1);
+
+	it('legacy only (the iAP2 route): legacy frames under the key pass, plaintext ones never', () => {
+		expect(() => assertSafeBluetoothFrames(legacy, key, 'legacy')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(plain, key, 'legacy')).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(Uint8Array.from([...legacy, ...plain]), key, 'legacy')).toThrow(forbidden);
+		// Under another printer's key the body is not JSON: refused as before.
+		expect(() => assertSafeBluetoothFrames(buildLegacyJsonFrame(json, deriveLegacyKey('02:11:22:33:44:55'), 1), key, 'legacy')).toThrow(
+			forbidden
+		);
+	});
+
+	it('file frames are opaque image data: their shape is checked, by path, but not their key', () => {
+		const image = new Uint8Array(892 * 2 + 10).fill(0x5a);
+		const legacyFiles = buildLegacyFileFrames(7, image, key);
+		const plainFiles = buildPlainFileFrames(7, image, 2);
+		// Under only 'legacy', legacy file frames pass; a plaintext (type-0) file frame never does.
+		for (const frame of legacyFiles) expect(() => assertSafeBluetoothFrames(frame, key, 'legacy')).not.toThrow();
+		for (const frame of plainFiles) expect(() => assertSafeBluetoothFrames(frame, key, 'legacy')).toThrow(forbidden);
+		// Without a key, legacy file frames are refused like legacy commands.
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], null)).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], null, 'legacy')).toThrow(forbidden);
+		// Under only 'plaintext', the other way round.
+		expect(() => assertSafeBluetoothFrames(plainFiles[0], null, 'plaintext')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(legacyFiles[0], key, 'plaintext')).toThrow(forbidden);
+		// Not key-checked: a legacy file frame made under another key passes (the image is opaque),
+		// while its shape rules still hold (legacy file frames always split, arc_msg_sn 0).
+		const otherKey = buildLegacyFileFrames(7, image, deriveLegacyKey('02:11:22:33:44:55'));
+		expect(() => assertSafeBluetoothFrames(otherKey[0], key, 'legacy')).not.toThrow();
+		const unsplit = encodeFrame({ ...parseFrames(legacyFiles[0])[0], split: false });
+		expect(() => assertSafeBluetoothFrames(unsplit, key, 'legacy')).toThrow(forbidden);
+		const numbered = encodeFrame({ ...parseFrames(legacyFiles[0])[0], arcMsgSn: 1 });
+		expect(() => assertSafeBluetoothFrames(numbered, key, 'legacy')).toThrow(forbidden);
+	});
+
+	it('plaintext only refuses legacy; without a limit both pass, as before', () => {
+		expect(() => assertSafeBluetoothFrames(legacy, key, 'plaintext')).toThrow(forbidden);
+		expect(() => assertSafeBluetoothFrames(plain, key, 'plaintext')).not.toThrow();
+		expect(() => assertSafeBluetoothFrames(Uint8Array.from([...legacy, ...plain]), key)).not.toThrow();
+	});
+});
+
+describe('the iAP2 floor (macOS direct route)', () => {
+	const synParams = parseLinkPacket(ACCESSORY_SYN).payload;
+	/** During the External Accessory session, for protocol 5 (com.hannto.mint on the 1S). */
+	const context: Iap2FloorContext = {
+		synParams,
+		controlSession: 10,
+		eaSession: 12,
+		maxPacketLength: 960,
+		eaSessionId: 1,
+		eaProtocolId: 5,
+		eaStarted: true
+	};
+	/** Identified, session not started yet. */
+	const identified: Iap2FloorContext = { ...context, eaStarted: false };
+	const before: Iap2FloorContext = {
+		synParams: null,
+		controlSession: null,
+		eaSession: null,
+		maxPacketLength: null,
+		eaSessionId: 1,
+		eaProtocolId: null,
+		eaStarted: false
+	};
+	const packet = (session: number, payload?: Uint8Array, control: number = LINK_CONTROL.ack) =>
+		encodeLinkPacket({ control, psn: 0x2c, pan: 1, session, payload });
+	const control = (id: number, params: Iap2Param[] = []) => packet(10, encodeControlMessage(id, params));
+	const challenge = new Uint8Array(32);
+	const pass = (bytes: Uint8Array, at = context) => expect(() => assertSafeIap2Packet(bytes, at)).not.toThrow();
+	const refuse = (bytes: Uint8Array, at = context) => expect(() => assertSafeIap2Packet(bytes, at)).toThrow(forbidden);
+
+	it('allows exactly the seven control messages the device side needs', () => {
+		expect([...IAP2_DEVICE_MESSAGES.keys()].sort()).toEqual(
+			[
+				MESSAGE.requestAuthenticationCertificate,
+				MESSAGE.requestAuthenticationChallengeResponse,
+				MESSAGE.authenticationSucceeded,
+				MESSAGE.startIdentification,
+				MESSAGE.identificationAccepted,
+				MESSAGE.startExternalAccessoryProtocolSession,
+				MESSAGE.stopExternalAccessoryProtocolSession
+			].sort()
+		);
+	});
+
+	it('lets the link set-up through: the detect, and a SYN+ACK that echoes the printer’s parameters', () => {
+		pass(IAP2_DETECT, before);
+		pass(IAP2_DETECT);
+		pass(encodeLinkPacket({ control: 0xc0, psn: 0x2b, pan: 0, session: 0, payload: synParams }));
+	});
+
+	it('lets bare ACKs, the allowlisted messages and the app’s own External Accessory data through', () => {
+		pass(packet(0));
+		pass(control(MESSAGE.requestAuthenticationCertificate));
+		pass(control(MESSAGE.requestAuthenticationChallengeResponse, [[0, challenge]]));
+		pass(control(MESSAGE.authenticationSucceeded));
+		pass(control(MESSAGE.startIdentification));
+		pass(control(MESSAGE.identificationAccepted));
+		pass(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 1)), identified);
+		pass(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(1)));
+		pass(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))));
+		pass(packet(12, encodeEaPayload(1, new Uint8Array(948))));
+	});
+
+	it('refuses a SYN+ACK before the printer proposed the link, or with anything but its parameters', () => {
+		refuse(encodeLinkPacket({ control: 0xc0, psn: 0x2b, pan: 0, session: 0, payload: synParams }), before);
+		const changed = synParams.slice();
+		changed[1] = 8; // more packets in flight than the printer offered
+		refuse(encodeLinkPacket({ control: 0xc0, psn: 0x2b, pan: 0, session: 0, payload: changed }));
+		refuse(encodeLinkPacket({ control: 0xc0, psn: 0x2b, pan: 0, session: 10, payload: synParams }));
+	});
+
+	it.each([
+		['SYN', LINK_CONTROL.syn],
+		['RST', LINK_CONTROL.rst],
+		['RST+ACK', LINK_CONTROL.rst | LINK_CONTROL.ack],
+		['EAK', LINK_CONTROL.eak | LINK_CONTROL.ack],
+		['SLP', LINK_CONTROL.slp | LINK_CONTROL.ack],
+		['no flags', 0]
+	])('refuses %s packets', (_name, flags) => {
+		refuse(packet(0, undefined, flags));
+		refuse(packet(12, encodeEaPayload(1, Uint8Array.of(1)), flags));
+	});
+
+	it.each([
+		['AuthenticationFailed', MESSAGE.authenticationFailed, []],
+		['IdentificationRejected', MESSAGE.identificationRejected, []],
+		['the accessory’s own AuthenticationCertificate', MESSAGE.authenticationCertificate, [[0, new Uint8Array(8)]]],
+		['RequestAppLaunch', 0xea02, []],
+		['StartPowerUpdates', 0xae00, []],
+		['an unknown message', 0x4e01, []]
+	] as [string, number, Iap2Param[]][])('refuses %s', (_name, id, params) => {
+		refuse(control(id, params));
+	});
+
+	it('refuses allowlisted messages with other parameters', () => {
+		refuse(control(MESSAGE.requestAuthenticationCertificate, [[0, Uint8Array.of(1)]]));
+		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[0, new Uint8Array(16)]]));
+		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[1, challenge]]));
+		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[0, challenge], [1, Uint8Array.of(0)]]));
+		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 2)), identified);
+		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, [...startSessionParams(5, 1)].reverse()), identified);
+		refuse(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(2)));
+		// Trailing bytes hidden inside an otherwise valid message.
+		const message = encodeControlMessage(MESSAGE.startIdentification);
+		const padded = Uint8Array.from([...message, 0, 0]);
+		padded[3] = padded.length;
+		refuse(packet(10, padded));
+	});
+
+	it('starts only the protocol identified as com.hannto.mint, once, and only after identification', () => {
+		const start = (protocol: number) => control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(protocol, 1));
+		pass(start(5), identified);
+		refuse(start(6), identified);
+		refuse(start(5), { ...identified, eaProtocolId: null });
+		refuse(start(5), context); // already started
+	});
+
+	it('sends External Accessory data and the stop only while the session is started', () => {
+		refuse(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))), identified);
+		refuse(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(1)), identified);
+		pass(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))), context);
+	});
+
+	it('refuses two control messages in one packet, and anything that is not one', () => {
+		const one = encodeControlMessage(MESSAGE.startIdentification);
+		refuse(packet(10, Uint8Array.from([...one, ...one])));
+		refuse(packet(10, Uint8Array.of(1, 2, 3, 4, 5, 6)));
+	});
+
+	it('refuses data on other sessions, for another External Accessory session, or without data', () => {
+		refuse(packet(11, Uint8Array.of(1, 2, 3)));
+		refuse(packet(12, encodeEaPayload(2, Uint8Array.of(0x7e))));
+		refuse(packet(12, encodeEaPayload(1, new Uint8Array(0))));
+		refuse(packet(0, encodeEaPayload(1, Uint8Array.of(0x7e))));
+		refuse(packet(3, Uint8Array.of(1)));
+	});
+
+	it('refuses data before the link is set up, and packets longer than the printer takes', () => {
+		refuse(control(MESSAGE.startIdentification), before);
+		refuse(packet(12, encodeEaPayload(1, new Uint8Array(949))));
+		refuse(packet(0), before);
+	});
+
+	it('refuses malformed writes: bad checksums, truncated, two packets, raw bytes', () => {
+		const good = packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64)));
+		const header = good.slice();
+		header[8] = (header[8] + 1) & 0xff;
+		const body = good.slice();
+		body[body.length - 1] ^= 1;
+		refuse(header);
+		refuse(body);
+		refuse(good.subarray(0, good.length - 1));
+		refuse(Uint8Array.from([...good, ...packet(0)]));
+		refuse(Uint8Array.from([...IAP2_DETECT, 0]));
+		refuse(text('cmd json\n{"method":"mixed_status","params":{},"id":1}'));
+		refuse(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1));
+		const bareHeader = packet(0);
+		bareHeader[8] = iap2Checksum(bareHeader, 0, 8);
+		pass(bareHeader);
 	});
 });

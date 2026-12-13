@@ -7,12 +7,12 @@
  * by `assertSafeBluetoothFrames` first, whatever produced it.
  *
  * Chromium opens these ports by service type only. On macOS that lookup lands on the 1S's Apple
- * accessory channel (22), never its print channel (1), so `open()` fails with "NetworkError:
- * Failed to open serial port" and the app falls back to the local bridge. Firefox opens the
- * /dev/cu port macOS makes for the printer instead, which lands on the same channel: it opens,
- * then closes before the printer answers, so macOS skips Web Serial in every browser. Other
- * systems may resolve to channel 2, which also speaks the print protocol; untried. A failure is
- * reported as such, and nothing has been sent.
+ * accessory channel (22), never its print channel (1), so this transport is not used there:
+ * channel 22 speaks iAP2, and in Chrome and Edge the app speaks it (iap2-transport.ts, on the
+ * port picked with `requestBluetoothPort` here). Firefox opens the /dev/cu port macOS makes for
+ * the printer instead, which passes no bytes at all, so a Mac in Firefox uses the bridge. Other
+ * systems may resolve to channel 2, which also speaks the print protocol. A failure is reported
+ * as such, and nothing has been sent.
  */
 import { BLUETOOTH } from './config';
 import { PrinterError } from './errors';

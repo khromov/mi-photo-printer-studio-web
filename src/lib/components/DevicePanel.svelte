@@ -36,10 +36,21 @@
 
 	const connecting = $derived(printer.connection === 'connecting');
 	const macTyped = $derived(printer.bluetoothMac.trim() !== '');
+
+	// Seconds since a Bluetooth connection attempt started: the Mac's direct route can take a
+	// while, and a running count shows it is not stuck.
+	let connectingFor = $state(0);
+	$effect(() => {
+		if (!connecting || printer.link !== 'bluetooth') return;
+		const started = Date.now();
+		connectingFor = 0;
+		const timer = setInterval(() => (connectingFor = Math.floor((Date.now() - started) / 1000)), 1000);
+		return () => clearInterval(timer);
+	});
 	const macValid = $derived(normalizeMac(printer.bluetoothMac) !== null);
 
 	// mixed_status is not polled during a job, so show what job_info reports instead.
-	const state = $derived.by(() => {
+	const stateLabel = $derived.by(() => {
 		if (printer.jobActive) return printer.job.jobState ?? printer.job.phase;
 		const status = printer.status;
 		if (!status) return '––';
@@ -72,7 +83,7 @@
 		<dl>
 			<div>
 				<dt>State</dt>
-				<dd>{state}</dd>
+				<dd>{stateLabel}</dd>
 			</div>
 			<div>
 				<dt>Error</dt>
@@ -99,6 +110,10 @@
 
 	{#if printer.message}
 		<p class="problem" role="alert">{printer.message}</p>
+	{/if}
+
+	{#if printer.notice}
+		<p class="notice" role="status">{printer.notice}</p>
 	{/if}
 
 	{#if !printer.supported}
@@ -133,7 +148,7 @@
 			</div>
 		{/if}
 
-		{#if printer.bridgeSupported || printer.directBluetooth}
+		{#if printer.bluetoothOffered}
 			<form
 				class="bluetooth"
 				onsubmit={(event) => {
@@ -172,6 +187,12 @@
 					</svg>
 					{connecting && printer.link === 'bluetooth' ? 'Connecting…' : 'Connect over Bluetooth'}
 				</button>
+				{#if connecting && printer.link === 'bluetooth' && printer.connectStep}
+					<p class="hint step" role="status">
+						{printer.connectStep}
+						{#if connectingFor > 0}<span class="mono elapsed">{connectingFor} s</span>{/if}
+					</p>
+				{/if}
 			</form>
 		{/if}
 
@@ -192,13 +213,15 @@
 		{#if printer.bridgeHelp}
 			<div class="bridge-help" role="status">
 				<p><strong>Bluetooth needs the Pocket Print bridge on this computer.</strong></p>
-				<p class="tip">
-					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-						<circle cx="8" cy="8" r="6.75" stroke="currentColor" stroke-width="1.5" />
-						<path d="M8 7.25v4M8 4.75v.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-					</svg>
-					Want to connect without a bridge? Use Chrome on Android!
-				</p>
+				{#if !printer.accessoryBluetooth}
+					<p class="tip">
+						<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+							<circle cx="8" cy="8" r="6.75" stroke="currentColor" stroke-width="1.5" />
+							<path d="M8 7.25v4M8 4.75v.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+						</svg>
+						Want to connect without a bridge? Use Chrome on Android!
+					</p>
+				{/if}
 				<ol>
 					<li>Pair the printer with this computer in its Bluetooth settings.</li>
 					<li>Run <code>{BRIDGE_COMMAND}</code> in a terminal and keep it open.</li>
@@ -432,5 +455,21 @@
 		color: var(--accent-deep);
 		font-size: 14px;
 		font-weight: 550;
+	}
+
+	.notice {
+		padding: 10px 12px;
+		border-radius: 12px;
+		background: var(--well);
+		font-size: 14px;
+	}
+
+	.step {
+		margin: 0;
+	}
+
+	.elapsed {
+		margin-left: 6px;
+		color: var(--ink-soft);
 	}
 </style>

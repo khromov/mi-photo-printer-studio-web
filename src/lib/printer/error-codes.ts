@@ -62,7 +62,7 @@ const CODES: readonly ErrorCodeInfo[] = [
 		code: -8201,
 		title: "Printer can't parse messages",
 		advice:
-			"Over Bluetooth it means the printer could not read the command. One that isn't added to the Mi Home app only takes commands keyed from its Bluetooth address: check the address. USB is not affected."
+			"Over Bluetooth it means the printer could not read the command. One that isn't added to the Mi Home app only takes commands keyed from its Bluetooth address: check the address, if you entered one. USB is not affected."
 	}
 ];
 
