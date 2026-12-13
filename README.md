@@ -27,7 +27,8 @@ open while you print. The bridge finds the address by itself.
 **Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed. Pair the
 printer with your phone and press **Connect over Bluetooth**. No address is needed if the
 printer has been added to the Mi Home app; otherwise the app asks for it (it's in your
-Bluetooth settings).
+Bluetooth settings). If Chrome says **No compatible devices found**, forget the printer in your
+phone's Bluetooth settings and pair it again while it's switched on.
 
 **iPhone and iPad** can't connect to the printer: Apple doesn't let browsers there use USB or
 this kind of Bluetooth. You can still load a photo and check the crop.
