@@ -868,6 +868,10 @@ export class Printer {
 	async print(prepare: () => Promise<Uint8Array>): Promise<void> {
 		const client = this.#client;
 		if (!client || this.jobActive) return;
+		// A failed cancel / resume belongs to the previous job.
+		if (this.settingError?.id === 'cancel_job' || this.settingError?.id === 'resume_printer') {
+			this.settingError = null;
+		}
 
 		const startedAt = Date.now();
 		let view: JobView = { phase: 'preparing', startedAt, phaseSince: startedAt };

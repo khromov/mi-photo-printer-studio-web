@@ -229,12 +229,13 @@ function isVerifiedSettingCommand(
  *   settings  the read/write command of a registry entry whose status is 'verified'
  *
  * Today the verified settings are the reads get_prop ["big_data"] and device_status {}, and
- * one action, clean ["mint"] (a print-head cleaning pass).
+ * three actions: clean ["mint"] (a print-head cleaning pass), cancel_job [id] and
+ * resume_printer {} (the job controls, sent only when the person presses them).
  *
- * Everything else throws before a single byte is written: unverified entries (cancel_job,
- * resume_printer, confirm_job, clean_data), any set_* or other get_prop that no
- * verified entry declares, and everything on the hard denylist (firmware, OTA, reset,
- * reboot, service modes, …), which stays refused even if a registry entry asks for it. The
+ * Everything else throws before a single byte is written: unverified entries (confirm_job,
+ * clean_data), any set_* or other get_prop that no verified entry declares, and everything
+ * on the hard denylist (firmware, OTA, reset, reboot, service modes, …), which stays
+ * refused even if a registry entry asks for it. The
  * debug shell is unreachable anyway: only "cmd json" and "cmd data" frames are ever built.
  */
 export function assertAllowedCommand(
@@ -540,6 +541,13 @@ export class PrinterClient {
 				() => {}
 			);
 		}
+		if (entry?.followUp) {
+			// The official app's next step (a cleaning resets the reminder). The action itself
+			// went through, so a failure here is only noted.
+			await this.writeSetting(entry.followUp).catch((error: unknown) =>
+				this.#note('note', `${entry.followUp} after ${id} failed: ${messageOf(error)}`)
+			);
+		}
 		return result;
 	}
 
@@ -547,8 +555,9 @@ export class PrinterClient {
 	 * Print one JPEG: check the printer is idle, create the job, send the data chunk by chunk
 	 * (waiting for each OK), then poll until the job is finished.
 	 *
-	 * Stops at the first unexpected answer and never sends cancel, resume or anything else to
-	 * "recover": the printer is left as it is and the error says where things stopped.
+	 * Stops at the first unexpected answer and never sends cancel, resume or anything else on
+	 * its own to "recover": the printer is left as it is and the error says where things
+	 * stopped. Cancel and resume are the person's (`writeSetting`, from the print panel).
 	 */
 	async print(
 		jpeg: Uint8Array,
@@ -691,7 +700,8 @@ export class PrinterClient {
 	}
 
 	async #waitForJob(jobId: number, onProgress: (progress: PrintProgress) => void): Promise<void> {
-		const deadline = Date.now() + this.#timing.jobTimeoutMs;
+		let deadline = Date.now() + this.#timing.jobTimeoutMs;
+		let polledAt = Date.now();
 		let lastState: string | null = null;
 		for (;;) {
 			let jobState: string | null = null;
@@ -703,6 +713,11 @@ export class PrinterClient {
 				if (!isPrinterError(error, 'timeout') || this.#closed) throw error;
 			}
 			if (jobState !== null) lastState = jobState;
+			// A pending job waits for the person (most often for paper, then Resume), who can also
+			// cancel it: the clock stops meanwhile, so the wait is not cut short under them.
+			const polled = Date.now();
+			if (jobState === 'pending') deadline += polled - polledAt;
+			polledAt = polled;
 			onProgress({ phase: 'printing', jobId, jobState });
 
 			if (jobState === 'finished') return;
@@ -715,7 +730,12 @@ export class PrinterClient {
 				);
 			}
 			if (jobState !== null && isFailedJobState(jobState)) {
-				throw new PrinterError('job-failed', `The printer reports the job as "${jobState}".`, jobState);
+				const s = jobState.toLowerCase();
+				const message =
+					s === 'canceled' || s === 'cancelled'
+						? 'The print was cancelled.'
+						: `The printer reports the job as "${jobState}".`;
+				throw new PrinterError('job-failed', message, jobState);
 			}
 			if (Date.now() >= deadline) {
 				throw new PrinterError(

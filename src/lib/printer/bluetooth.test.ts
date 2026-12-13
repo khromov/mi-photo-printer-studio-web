@@ -238,7 +238,8 @@ describe('PrinterClient over Bluetooth', () => {
 
 	it('keeps the allowlist: unverified settings and unknown methods never reach the printer', async () => {
 		const { printer, client } = setup();
-		await expect(client.writeSetting('cancel_job', null)).rejects.toMatchObject({ code: 'unverified' });
+		await expect(client.writeSetting('confirm_job', 1)).rejects.toMatchObject({ code: 'unverified' });
+		await expect(client.writeSetting('cancel_job', null)).rejects.toMatchObject({ code: 'forbidden' });
 		expect(printer.frames).toHaveLength(0);
 	});
 });
