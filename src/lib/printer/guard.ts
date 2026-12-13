@@ -279,6 +279,10 @@ export interface Iap2FloorContext {
 	maxPacketLength: number | null;
 	/** The External Accessory session id this app starts (IAP2.eaSessionId). */
 	eaSessionId: number;
+	/** The protocol id the printer gave `com.hannto.mint` in its identification; null before. */
+	eaProtocolId: number | null;
+	/** The External Accessory session has been started (and not stopped). */
+	eaStarted: boolean;
 }
 
 interface Iap2ParamRule {
@@ -286,7 +290,12 @@ interface Iap2ParamRule {
 	length: number;
 	/** The parameter is the app's External Accessory session id (u16). */
 	isEaSession?: true;
+	/** The parameter is the protocol id identified as `com.hannto.mint` (u8). */
+	isEaProtocol?: true;
 }
+
+/** When a message may be sent: before the session (and after identification), or during it. */
+type Iap2MessageWhen = 'any' | 'to start the session' | 'during the session';
 
 /**
  * The control-session messages the app may send on the iAP2 route, each with exactly these
@@ -295,8 +304,10 @@ interface Iap2ParamRule {
  * are never checked), report authentication as succeeded, start and accept identification,
  * and start and stop the External Accessory session. Every other message is refused.
  */
-export const IAP2_DEVICE_MESSAGES: ReadonlyMap<number, { name: string; params: readonly Iap2ParamRule[] }> =
-	new Map([
+export const IAP2_DEVICE_MESSAGES: ReadonlyMap<
+	number,
+	{ name: string; params: readonly Iap2ParamRule[]; when?: Iap2MessageWhen }
+> = new Map<number, { name: string; params: readonly Iap2ParamRule[]; when?: Iap2MessageWhen }>([
 		[MESSAGE.requestAuthenticationCertificate, { name: 'RequestAuthenticationCertificate', params: [] }],
 		[
 			MESSAGE.requestAuthenticationChallengeResponse,
@@ -310,14 +321,19 @@ export const IAP2_DEVICE_MESSAGES: ReadonlyMap<number, { name: string; params: r
 			{
 				name: 'StartExternalAccessoryProtocolSession',
 				params: [
-					{ id: 0, length: 1 },
+					{ id: 0, length: 1, isEaProtocol: true },
 					{ id: 1, length: 2, isEaSession: true }
-				]
+				],
+				when: 'to start the session'
 			}
 		],
 		[
 			MESSAGE.stopExternalAccessoryProtocolSession,
-			{ name: 'StopExternalAccessoryProtocolSession', params: [{ id: 0, length: 2, isEaSession: true }] }
+			{
+				name: 'StopExternalAccessoryProtocolSession',
+				params: [{ id: 0, length: 2, isEaSession: true }],
+				when: 'during the session'
+			}
 		]
 	]);
 
@@ -338,11 +354,16 @@ function assertAllowedIap2Control(payload: Uint8Array, context: Iap2FloorContext
 	}
 	const rule = IAP2_DEVICE_MESSAGES.get(message.id);
 	if (!rule) refuse(`iAP2 control message ${hex16(message.id)} (not on the iAP2 allowlist)`);
+	if (rule.when === 'to start the session' && (context.eaProtocolId === null || context.eaStarted)) {
+		refuse(`${rule.name} ${context.eaStarted ? 'while the session is already started' : 'before identification'}`);
+	}
+	if (rule.when === 'during the session' && !context.eaStarted) refuse(`${rule.name} without a started session`);
 	const shaped =
 		message.params.length === rule.params.length &&
 		message.params.every(([id, data], i) => {
 			const expected = rule.params[i];
 			if (id !== expected.id || data.length !== expected.length) return false;
+			if (expected.isEaProtocol && data[0] !== context.eaProtocolId) return false;
 			return !expected.isEaSession || ((data[0] << 8) | data[1]) === context.eaSessionId;
 		}) &&
 		// Exactly the bytes these parameters encode to: nothing trailing, nothing hidden.
@@ -356,8 +377,10 @@ function assertAllowedIap2Control(payload: Uint8Array, context: Iap2FloorContext
  * (`context.synParams`, so nothing is negotiated that the printer did not propose); a bare ACK;
  * or one data packet (ACK flag, valid checksums, within the printer's maximum length) that
  * holds either exactly one control message from IAP2_DEVICE_MESSAGES on the control session,
- * or data for the app's own External Accessory session on that session. Never RST, EAK, SLP
- * or a SYN of its own, and nothing before the printer has proposed the link.
+ * or data for the app's own External Accessory session on that session while it is started.
+ * The session may only be started for the protocol the printer identified as
+ * `com.hannto.mint`, and only stopped while started. Never RST, EAK, SLP or a SYN of its own,
+ * and nothing before the printer has proposed the link.
  *
  * The External Accessory data is Hannto frames in pieces, which a single packet cannot show
  * whole: the transport runs every frame through `assertSafeBluetoothFrames` (plaintext only)
@@ -395,6 +418,7 @@ export function assertSafeIap2Packet(bytes: Uint8Array, context: Iap2FloorContex
 		return;
 	}
 	if (session === context.eaSession) {
+		if (!context.eaStarted) refuse('External Accessory data without a started session');
 		if (payload.length <= EA_SESSION_ID_LENGTH || ((payload[0] << 8) | payload[1]) !== context.eaSessionId) {
 			refuse("External Accessory data that is not for the app's own session");
 		}

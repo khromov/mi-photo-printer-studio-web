@@ -16,7 +16,9 @@
  * of its content is logged beyond the protocol names.
  *
  * Every message sent here is on the floor's allowlist (IAP2_DEVICE_MESSAGES in guard.ts),
- * which the link enforces on every packet.
+ * which the link enforces on every packet. This class keeps the floor told which protocol id
+ * the printer identified and whether the session is started, so the floor allows starting only
+ * that protocol, and External Accessory data and the stop only during the session.
  */
 import {
 	ControlReader,
@@ -115,6 +117,7 @@ export class Iap2Control {
 			);
 		}
 		await this.#send(MESSAGE.identificationAccepted);
+		this.#link.floor.eaProtocolId = protocolId;
 		this.#log(
 			`authentication: certificate ${dataBytes(certificate)} bytes, challenge response ${dataBytes(response)} bytes ` +
 				`(neither checked); identification offers ${protocols.join(', ')}`
@@ -128,22 +131,28 @@ export class Iap2Control {
 		};
 	}
 
-	/** StartExternalAccessoryProtocolSession: from now on the protocol's bytes go on the EA session. */
+	/** StartExternalAccessoryProtocolSession: once acknowledged, the protocol's bytes go on the EA session. */
 	async startSession(protocolId: number, sessionId: number): Promise<void> {
 		await this.#send(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(protocolId, sessionId));
+		this.#link.floor.eaStarted = true;
 	}
 
-	/** StopExternalAccessoryProtocolSession. */
+	/** StopExternalAccessoryProtocolSession: no more External Accessory data from here on. */
 	async stopSession(sessionId: number): Promise<void> {
+		const { floor } = this.#link;
 		await this.#send(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(sessionId));
+		floor.eaStarted = false;
 	}
 
 	async #send(id: number, params: Iap2Param[] = []): Promise<void> {
 		await this.#link.sendMessage(this.#session, [encodeControlMessage(id, params)]);
 	}
 
-	/** The first message `id` from the printer, waiting up to `ms`; null if none came. */
-	async #receive(id: number, ms: number): Promise<ControlMessage | null> {
+	/**
+	 * The first message `id` from the printer, waiting up to `ms`; null if none came. Without
+	 * `required` the caller carries on without it, which is noted.
+	 */
+	async #receive(id: number, ms: number, options: { required?: boolean } = {}): Promise<ControlMessage | null> {
 		const deadline = Date.now() + ms;
 		for (;;) {
 			const index = this.#inbox.findIndex((message) => message.id === id);

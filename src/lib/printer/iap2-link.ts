@@ -159,7 +159,9 @@ export class Iap2Link {
 			controlSession: null,
 			eaSession: null,
 			maxPacketLength: null,
-			eaSessionId: options.eaSessionId
+			eaSessionId: options.eaSessionId,
+			eaProtocolId: null,
+			eaStarted: false
 		};
 	}
 

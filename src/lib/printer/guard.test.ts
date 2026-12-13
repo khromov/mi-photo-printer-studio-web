@@ -514,8 +514,27 @@ describe('Bluetooth floor (plaintext frames)', () => {
 
 describe('the iAP2 floor (macOS direct route)', () => {
 	const synParams = parseLinkPacket(ACCESSORY_SYN).payload;
-	const context: Iap2FloorContext = { synParams, controlSession: 10, eaSession: 12, maxPacketLength: 960, eaSessionId: 1 };
-	const before: Iap2FloorContext = { synParams: null, controlSession: null, eaSession: null, maxPacketLength: null, eaSessionId: 1 };
+	/** During the External Accessory session, for protocol 5 (com.hannto.mint on the 1S). */
+	const context: Iap2FloorContext = {
+		synParams,
+		controlSession: 10,
+		eaSession: 12,
+		maxPacketLength: 960,
+		eaSessionId: 1,
+		eaProtocolId: 5,
+		eaStarted: true
+	};
+	/** Identified, session not started yet. */
+	const identified: Iap2FloorContext = { ...context, eaStarted: false };
+	const before: Iap2FloorContext = {
+		synParams: null,
+		controlSession: null,
+		eaSession: null,
+		maxPacketLength: null,
+		eaSessionId: 1,
+		eaProtocolId: null,
+		eaStarted: false
+	};
 	const packet = (session: number, payload?: Uint8Array, control: number = LINK_CONTROL.ack) =>
 		encodeLinkPacket({ control, psn: 0x2c, pan: 1, session, payload });
 	const control = (id: number, params: Iap2Param[] = []) => packet(10, encodeControlMessage(id, params));
@@ -550,7 +569,7 @@ describe('the iAP2 floor (macOS direct route)', () => {
 		pass(control(MESSAGE.authenticationSucceeded));
 		pass(control(MESSAGE.startIdentification));
 		pass(control(MESSAGE.identificationAccepted));
-		pass(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 1)));
+		pass(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 1)), identified);
 		pass(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(1)));
 		pass(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))));
 		pass(packet(12, encodeEaPayload(1, new Uint8Array(948))));
@@ -592,14 +611,28 @@ describe('the iAP2 floor (macOS direct route)', () => {
 		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[0, new Uint8Array(16)]]));
 		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[1, challenge]]));
 		refuse(control(MESSAGE.requestAuthenticationChallengeResponse, [[0, challenge], [1, Uint8Array.of(0)]]));
-		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 2)));
-		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, [...startSessionParams(5, 1)].reverse()));
+		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(5, 2)), identified);
+		refuse(control(MESSAGE.startExternalAccessoryProtocolSession, [...startSessionParams(5, 1)].reverse()), identified);
 		refuse(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(2)));
 		// Trailing bytes hidden inside an otherwise valid message.
 		const message = encodeControlMessage(MESSAGE.startIdentification);
 		const padded = Uint8Array.from([...message, 0, 0]);
 		padded[3] = padded.length;
 		refuse(packet(10, padded));
+	});
+
+	it('starts only the protocol identified as com.hannto.mint, once, and only after identification', () => {
+		const start = (protocol: number) => control(MESSAGE.startExternalAccessoryProtocolSession, startSessionParams(protocol, 1));
+		pass(start(5), identified);
+		refuse(start(6), identified);
+		refuse(start(5), { ...identified, eaProtocolId: null });
+		refuse(start(5), context); // already started
+	});
+
+	it('sends External Accessory data and the stop only while the session is started', () => {
+		refuse(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))), identified);
+		refuse(control(MESSAGE.stopExternalAccessoryProtocolSession, stopSessionParams(1)), identified);
+		pass(packet(12, encodeEaPayload(1, Uint8Array.of(0x7e, 0x64))), context);
 	});
 
 	it('refuses two control messages in one packet, and anything that is not one', () => {
