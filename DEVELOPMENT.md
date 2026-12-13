@@ -167,6 +167,15 @@ changes:
   public Bluetooth address. Works on every 1S, added to Mi Home or not. The key is public, so
   this is a compatibility codec, not security.
 
+**One mode per connection** (seen live, firmware 2.1.2_0015, on a printer added to Mi Home):
+the first frame on an RFCOMM connection fixes that connection's mode. After a plaintext frame
+every legacy frame on it is refused, and after a legacy frame (even one with the wrong key)
+every plaintext one. Nothing persists: a fresh connection starts over. Every refusal, whether
+for the wrong mode, the wrong key or a printer not added to Mi Home, is the same plaintext
+(type-0) frame, `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`,
+never a type-2 one. So a connection never carries both paths: trying the other one means
+closing the link and opening a fresh one.
+
 The reverse engineering behind both is in private research notes, not in this repository.
 
 | | Status |
@@ -177,7 +186,8 @@ The reverse engineering behind both is in private research notes, not in this re
 | Plaintext, read-only JSON and printing | **verified live** on a printer added to Mi Home (firmware 2.1.2_0015), from a Python script through the bridge's macOS RFCOMM helper: `mixed_status`, `get_prop ["device_info"]`, and a printed photo (209 frames in 3.8 s, about 55 s to print) |
 | The app's own plaintext flow | **verified live** through the bridge 0.2.0 on macOS (Chrome): detected without an address, status, and a printed photo (318 frames) |
 | The app with a 0.1.x bridge | **verified live** on macOS: it stays on the legacy path and connects |
-| The app's plaintext flow over Web Serial (Android, Windows, Linux); falling back to legacy on -8201 | not yet tried on hardware (the test printer is added to Mi Home, so it never answers -8201) |
+| The one-mode-per-connection rule and the plaintext refusal format | **verified live** on a printer added to Mi Home, read-only, through the bridge's macOS helper (above) |
+| The app's plaintext flow over Web Serial (Android, Windows, Linux); reconnecting for legacy after -8201 | not yet tried on hardware (the test printer is added to Mi Home, so it never refuses the plaintext probe) |
 | The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
 | Web Serial on macOS | **cannot work** with this printer, in Chrome or Firefox 162 (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
@@ -216,30 +226,33 @@ opens it, but the link closes before the printer answers `mixed_status`. Channel
    reports the paired printers with their addresses, so nothing needs typing.
 3. Only if the bridge was needed and is not running, the panel explains how to start it.
 
-Then, on whichever link opened, the path (`#attachBluetooth`; one `PrinterClient` throughout,
-on `autoBluetoothWire` in `bluetooth.ts`):
+Then the path (`#attachBluetooth`), one link per path and one wire per link (`plainWireFormat`
+or `legacyWireFormat` in `bluetooth.ts`):
 
-1. `get_prop ["device_info"]` in plaintext. Bridges before 0.2.0 end the session on a plaintext
-   frame, so through one of those (the version is in its hello, compared by semver: a 0.2.0
-   prerelease counts as before) the app skips this and uses legacy from the start.
-2. A reply: the printer was added to Mi Home. The connection stays plaintext. On the direct
-   route, if no address is remembered yet, the `mac` in the reply is remembered for a later
-   legacy connection; it never replaces a remembered one, which a connection proved (the
-   `mac` is very likely the Bluetooth address, but unproven: USB only suggests it too).
+1. `get_prop ["device_info"]` in plaintext, as the first frame on the link that opened.
+   Bridges before 0.2.0 end the session on a plaintext frame, so through one of those (the
+   version is in its hello, compared by semver: a 0.2.0 prerelease counts as before) the app
+   skips this and uses legacy from the first frame.
+2. A reply: the printer was added to Mi Home. The connection stays plaintext on that link. On
+   the direct route, if no address is remembered yet, the `mac` in the reply (the printer's
+   Bluetooth address) is remembered for a later legacy connection; it never replaces a
+   remembered one, which a connection proved.
 3. If the address is known (the bridge's pairing, remembered, from USB `device_info`, or
-   typed), anything else switches the same link to legacy, whose own `mixed_status` and
-   `device_info` then decide; only a link that closes ends the attempt. That covers the
-   expected `event.rpt_err` -8201 of a printer not added to Mi Home, but also what such a
-   printer has never been seen to do and can no longer be tried here: a -8201 sent encrypted
-   (with the address, the plaintext phase decrypts type-2 frames, so it is still recognised),
-   an unreadable answer, or no answer within 5 s. After the switch, a plaintext -8201 can only
-   be a late answer to the probe (legacy commands are answered in type-2 frames), so it is
-   noted and dropped instead of failing a legacy request; anything that arrived earlier is
-   discarded as stale before each request anyway.
+   typed), anything else but the link closing ends that link and opens a **fresh** one, legacy
+   from its first frame; its own `mixed_status` and `device_info` then decide. That covers the
+   -8201 of a printer not added to Mi Home, and also an answer that cannot be read or no answer
+   within 5 s, which such a printer has never been seen to give and can no longer be tried
+   here. Direct route: the port is closed and the same, already allowed, port opened again (no
+   chooser; an open that fails right away is retried for up to 3 s while the system lets go
+   of the old link). Bridge: the bridge takes one open per session, so the app closes the
+   session, waits until its socket has closed, and opens through a new one
+   (`BridgeSession.reopen`); see the bridge below for how it hands the printer over. A late
+   answer to the probe can only land on the closed link.
 4. Without an address: -8201 makes the app close the link and ask for the address; the field
    only appears then, with a note that adding the printer in Mi Home removes the step. The
-   port is kept, so the next press skips the chooser. Anything else (no reply within 5 s, say)
-   is a port that did not work, as before: bridge fallback where there is one.
+   port is kept, so the next press skips the chooser (and probes again, then reconnects for
+   legacy). Anything else (no reply within 5 s, say) is a port that did not work, as before:
+   bridge fallback where there is one.
 
 **The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge@latest`, or
 `npm run bridge` from this repository) is a dependency-free Node CLI with a WebSocket server on
@@ -248,7 +261,9 @@ a Swift binary on macOS (IOBluetooth), Python's standard library on Linux (BlueZ
 Windows PowerShell with its built-in C# compiler on Windows (Winsock `AF_BTH`). It accepts
 only the app's origins (the published site; `http://localhost` and `127.0.0.1` for
 development; `--allow-origin` for more) through a loopback `Host`; lists and opens only
-*paired* photo printers (no scanning); holds one connection at a time; and runs every frame
+*paired* photo printers (no scanning); holds one connection at a time, and frees the printer
+only once the helper of a closed link has exited (until then another session's `open` gets
+`{"type":"error","code":"busy",…}`, and `reopen` retries for up to 10 s); and runs every frame
 through the same `assertSafeBluetoothFrames` floor the app uses, bundled from `guard.ts` (from
 0.2.0 it passes plaintext frames; 0.1.x refuses them, hence the version check above). The
 protocol between them is in [`bridge-protocol.ts`](src/lib/printer/bridge-protocol.ts), the
@@ -286,10 +301,11 @@ answered.
   acknowledges the file frames; a reported error stops the transfer. Then `job_info` polling;
   its result is a list, `[{"job_id":…,"job_state":"downloading"|"printing"|"finished",…}]`.
 - A command the printer cannot take is answered with an id-less
-  `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}`, which
-  fails the waiting request at once. In plaintext that means the printer is not added to Mi
-  Home. On the legacy path, it and a reply that does not decrypt to JSON almost always mean a
-  wrong address.
+  `{"method":"event.rpt_err","params":{"code":-8201,"message":"json parse error"}}` in a
+  plaintext frame, whatever the path, which fails the waiting request at once. As the first
+  plaintext frame on a link that means the printer is not added to Mi Home; on the legacy path,
+  a wrong address. A legacy reply that does not decrypt to JSON fails the request too (also
+  most likely a wrong address).
 
 **The address** is only needed on the legacy path, so only for a printer not added to Mi Home.
 It is taken from the bridge's pairing list, filled in from USB `device_info`, or typed into
@@ -397,12 +413,15 @@ photos and no device identifiers.
   (chunk sizes, sequence numbers, split flag, frames per write), and the Bluetooth floor. The
   bridge over real sockets with a fake platform: the WebSocket server, origin / host refusal,
   pairing-list-only opens, the floor, one session at a time, link loss, and the app's client
-  end to end (status and a print, plaintext and legacy). The route and path choice (serial
-  first with or without an address, bridge fallback, instructions only when needed;
-  plaintext, legacy on -8201 with a known address (also on an encrypted -8201, an unreadable
-  answer or silence), asking for it otherwise, legacy only through a 0.1.x bridge or a 0.2.0
-  prerelease).
+  end to end (status and a print, plaintext and legacy), handing the printer over only once
+  a closed link's helper has exited, and reconnecting through a new session meanwhile. The
+  fake printer locks each connection to the mode of its first frame and refuses in plaintext,
+  as the 1S does; against it, legacy on the probe's link is refused and a fresh link works.
+  The route and path choice (serial first with or without an address, bridge fallback,
+  instructions only when needed; plaintext, a fresh legacy link after -8201 or silence with a
+  known address on both routes, asking for the address otherwise, legacy only through a 0.1.x
+  bridge or a 0.2.0 prerelease).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
-  flow over Web Serial, the switch to legacy after -8201 (on a printer not added to Mi Home),
-  Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
+  flow over Web Serial, the reconnect for legacy after -8201 (on a printer not added to Mi
+  Home), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
