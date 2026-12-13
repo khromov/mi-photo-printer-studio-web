@@ -5,9 +5,9 @@
  *
  *   out  every data packet gets the next sequence number and waits in a window of at most the
  *        printer's "max outstanding" packets; an ACK clears every packet up to its PAN, an EAK
- *        (the printer got later packets but not these) resends the missing ones at once, and a
- *        packet unacknowledged after `retransmitMs` is resent, up to `maxRetransmissions`
- *        times, after which the link has failed
+ *        (the printer got later packets but not these) resends the ones sent before the latest
+ *        it lists, once per hold-off, and a packet unacknowledged `retransmitMs` after the port
+ *        took it is resent, up to `maxRetransmissions` times, after which the link has failed
  *   in   every data packet in order is acknowledged at once and handed to its session's
  *        handler; a duplicate is acknowledged again and dropped; one out of order is dropped
  *        and the last in-order one acknowledged, so the printer resends
@@ -103,7 +103,13 @@ interface Outgoing {
 	psn: number;
 	session: number;
 	payload: Uint8Array;
+	/**
+	 * When the port took the last write of it: the retransmission clock. Infinity while a write
+	 * is under way, so the port's back-pressure is never mistaken for a missing ACK.
+	 */
 	sentAt: number;
+	/** When it was last resent (null: never), so a series of EAKs resends it only once. */
+	resentAt: number | null;
 	retransmissions: number;
 	acked: () => void;
 	failed: (error: Error) => void;
@@ -242,27 +248,33 @@ export class Iap2Link {
 
 	/**
 	 * Send one message on `session`: each payload in a packet of its own, as the window allows,
-	 * then wait until all of them are acknowledged. Rejects if the floor refuses a packet
-	 * (nothing of it is written) or the link fails.
+	 * then wait until all of them are acknowledged. Every packet is checked (size, floor) before
+	 * the first is written, so a refused message writes nothing. Rejects if the link fails.
 	 */
 	async sendMessage(session: number, payloads: readonly Uint8Array[]): Promise<MessageResult> {
 		this.#assertUp();
 		const params = this.#params as LinkParams;
-		const started = Date.now();
-		const sent: Outgoing[] = [];
-		const acks: Promise<void>[] = [];
 		for (const payload of payloads) {
 			if (PACKET_OVERHEAD + payload.length > params.maxPacketLength) {
 				throw new RangeError(`An iAP2 payload of ${payload.length} bytes does not fit a ${params.maxPacketLength}-byte packet.`);
 			}
-			await this.#until(() => this.#unacked.length < Math.max(1, params.maxOutstanding), Infinity);
+			// Sequence numbers do not change what the floor allows.
+			assertSafeIap2Packet(encodeLinkPacket({ control: LINK_CONTROL.ack, psn: 0, pan: 0, session, payload }), this.floor);
+		}
+		const window = Math.max(1, params.maxOutstanding);
+		const started = Date.now();
+		const sent: Outgoing[] = [];
+		const acks: Promise<void>[] = [];
+		for (const payload of payloads) {
+			// Others may be waiting for the window too: take a slot only while one is free, with
+			// nothing awaited between the check and taking it.
+			while (this.#unacked.length >= window) await this.#until(() => this.#unacked.length < window, Infinity);
 			const psn = nextPsn(this.#psn);
 			const packet = encodeLinkPacket({ control: LINK_CONTROL.ack, psn, pan: this.#received, session, payload });
-			assertSafeIap2Packet(packet, this.floor);
 			this.#psn = psn;
 			let outgoing!: Outgoing;
 			const acked = new Promise<void>((resolve, reject) => {
-				outgoing = { psn, session, payload, sentAt: Date.now(), retransmissions: 0, acked: resolve, failed: reject };
+				outgoing = { psn, session, payload, sentAt: Infinity, resentAt: null, retransmissions: 0, acked: resolve, failed: reject };
 			});
 			acked.catch(() => {}); // the failure also reaches the caller through Promise.all below
 			this.#unacked.push(outgoing);
@@ -271,7 +283,7 @@ export class Iap2Link {
 			this.stats.dataPackets++;
 			this.stats.peakOutstanding = Math.max(this.stats.peakOutstanding, this.#unacked.length);
 			this.#arm();
-			this.#writeChecked(packet);
+			this.#sendData(outgoing, packet);
 		}
 		await Promise.all(acks);
 		return {
@@ -311,9 +323,11 @@ export class Iap2Link {
 			return;
 		}
 
-		if (!this.#receivedData && psn !== nextPsn(this.#received)) {
-			// iAP2 numbers the first data packet after the SYN's; take the printer's count as it is.
-			this.#log(`the printer's first data packet is numbered ${psn}, not ${nextPsn(this.#received)}; following its count`);
+		if (!this.#receivedData && psn === this.#received) {
+			// iAP2 numbers the first data packet after the SYN (as the 1S does). One numbered like
+			// the SYN itself is taken as the first, not as a duplicate. Anything else out of order
+			// is dropped below, so a lost first packet is resent, never skipped.
+			this.#log(`the printer's first data packet is numbered ${psn}, like its SYN; taking it as the first`);
 			this.#received = (psn - 1) & 0xff;
 		}
 		if (psn === nextPsn(this.#received)) {
@@ -364,14 +378,35 @@ export class Iap2Link {
 		if (this.#unacked.length === 0) this.#disarm();
 	}
 
-	/** EAK: the printer lists the packets it got out of order; resend the others at once. */
-	#extendedAck(received: Uint8Array): void {
+	/**
+	 * EAK: the printer lists the packets it got beyond its cumulative ACK. Unacknowledged packets
+	 * sent before the latest one listed, and not listed themselves, were lost: resend them at
+	 * once, unless already resent within the hold-off (an earlier EAK asked for them, and the
+	 * resend is still on its way). Packets sent after the latest listed one may simply still be
+	 * in flight; the retransmission timer looks after them.
+	 */
+	#extendedAck(listed: Uint8Array): void {
 		this.stats.eaks++;
-		const got = new Set(received);
-		for (const outgoing of [...this.#unacked]) {
-			if (!got.has(outgoing.psn)) this.#retransmit(outgoing, 'the printer reported it missing');
+		const got = new Set(listed);
+		// #unacked is in sending order, so this is the modular order of the sequence numbers.
+		let latest = -1;
+		this.#unacked.forEach((outgoing, i) => {
+			if (got.has(outgoing.psn)) latest = i;
+		});
+		const now = Date.now();
+		const holdOff = this.#eakHoldOffMs();
+		for (const outgoing of this.#unacked.slice(0, Math.max(0, latest))) {
+			if (got.has(outgoing.psn)) continue;
+			if (outgoing.resentAt !== null && now - outgoing.resentAt < holdOff) continue;
+			this.#retransmit(outgoing, 'the printer reported it missing');
 			if (this.#failure) return;
 		}
+	}
+
+	/** How long a resend answers later EAKs: the printer's cumulative ACK timeout, at most the retransmission timeout. */
+	#eakHoldOffMs(): number {
+		const { retransmitMs } = this.#options.timing;
+		return Math.min(retransmitMs, this.#params?.cumulativeAckTimeoutMs || retransmitMs);
 	}
 
 	/* --------------------------------------------------------------- sending */
@@ -432,10 +467,11 @@ export class Iap2Link {
 			return;
 		}
 		outgoing.retransmissions++;
-		outgoing.sentAt = Date.now();
+		outgoing.resentAt = Date.now();
 		this.stats.retransmissions++;
 		this.#log(`resent packet ${outgoing.psn} (${why}, ${outgoing.retransmissions}/${cap})`);
-		this.#writeChecked(
+		this.#sendData(
+			outgoing,
 			encodeLinkPacket({
 				control: LINK_CONTROL.ack,
 				psn: outgoing.psn,
@@ -443,6 +479,19 @@ export class Iap2Link {
 				session: outgoing.session,
 				payload: outgoing.payload
 			})
+		);
+	}
+
+	/** Write a data packet (first time or resend); its retransmission clock starts once the port took it. */
+	#sendData(outgoing: Outgoing, packet: Uint8Array<ArrayBuffer>): void {
+		outgoing.sentAt = Infinity;
+		this.#write(packet).then(
+			() => {
+				outgoing.sentAt = Date.now();
+			},
+			(error: unknown) => {
+				if (!this.#failure) this.#fail(messageOf(error));
+			}
 		);
 	}
 

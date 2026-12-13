@@ -577,8 +577,9 @@ export interface FakeAccessoryOptions {
 	 */
 	choke?: { minIntervalMs: number; afterFrames: number };
 	/**
-	 * After a lost packet, answer the next (out-of-order) one with an EAK that lists nothing
-	 * received, asking for everything unacknowledged at once. Default: wait for the resend.
+	 * After a lost packet, keep the ones that come after it and answer each with an EAK listing
+	 * all of those kept so far (a growing list); once the lost one arrives, take them in order.
+	 * Default: drop them and wait for the resends.
 	 */
 	eak?: boolean;
 	/** Send every packet carrying a printer reply twice, as a lost ACK would make it. */
@@ -646,8 +647,10 @@ export class FakeAccessory {
 	dropped = 0;
 	/** Host data packets that came again after they had been taken (resends). */
 	duplicates = 0;
-	/** Host data packets that came after a lost one, and were dropped. */
+	/** Host data packets that came after a lost one (dropped, or kept with `eak`). */
 	outOfOrder = 0;
+	/** The lists of sequence numbers in the EAKs sent, in order (`eak`). */
+	readonly eaksSent: number[][] = [];
 	/** The accessory stopped acknowledging (`choke`). */
 	choked = false;
 	established = false;
@@ -668,6 +671,8 @@ export class FakeAccessory {
 	#psn = 0;
 	#hostPsn = 0;
 	#dataIndex = 0;
+	/** With `eak`: host data packets received after a gap, by sequence number, with their index. */
+	readonly #ahead = new Map<number, { packet: LinkPacket; index: number }>();
 	#hannto: Uint8Array = new Uint8Array(0);
 	#frameStartAt = 0;
 	#framePackets = 0;
@@ -761,28 +766,49 @@ export class FakeAccessory {
 			return;
 		}
 		if (psn !== nextPsn(this.#hostPsn)) {
-			if (isAcknowledgedBy(psn, this.#hostPsn)) {
+			if (isAcknowledgedBy(psn, this.#hostPsn) || this.#ahead.has(psn)) {
 				this.duplicates++;
 				this.#ack(this.#hostPsn, 0, false);
 			} else {
-				// A packet before this one was lost. Not buffered: it comes again after that one.
+				// A packet before this one was lost.
 				this.outOfOrder++;
 				if (this.#options.eak) {
+					this.#ahead.set(psn, { packet, index });
+					const listed = [...this.#ahead.keys()];
+					this.eaksSent.push(listed);
 					this.#send(
-						encodeLinkPacket({ control: LINK_CONTROL.eak | LINK_CONTROL.ack, psn: this.#psn, pan: this.#hostPsn, session: 0 })
+						encodeLinkPacket({
+							control: LINK_CONTROL.eak | LINK_CONTROL.ack,
+							psn: this.#psn,
+							pan: this.#hostPsn,
+							session: 0,
+							payload: Uint8Array.from(listed)
+						})
 					);
 				}
 			}
 			return;
 		}
-		this.#hostPsn = psn;
-		let completedFrame = false;
-		if (packet.session === this.#controlSession) this.#onControl(payload);
-		else if (packet.session === this.#eaSession) completedFrame = this.#onEa(payload);
-		else this.violations.push(`data on session ${packet.session}`);
+		let completedFrame = this.#take(packet);
+		let last = { packet, index };
+		// Packets kept after a gap follow, in order, once the gap is filled.
+		for (let next = this.#ahead.get(nextPsn(this.#hostPsn)); next && !this.choked; next = this.#ahead.get(nextPsn(this.#hostPsn))) {
+			this.#ahead.delete(next.packet.psn);
+			completedFrame = this.#take(next.packet) || completedFrame;
+			last = next;
+		}
 		if (this.choked) return;
 		const delay = this.#options.ackDelayMs;
-		this.#ack(psn, typeof delay === 'function' ? delay(packet, index) : (delay ?? 0), completedFrame);
+		this.#ack(this.#hostPsn, typeof delay === 'function' ? delay(last.packet, last.index) : (delay ?? 0), completedFrame);
+	}
+
+	/** An in-order host data packet. True if it completed a Hannto frame. */
+	#take(packet: LinkPacket): boolean {
+		this.#hostPsn = packet.psn;
+		if (packet.session === this.#controlSession) this.#onControl(packet.payload);
+		else if (packet.session === this.#eaSession) return this.#onEa(packet.payload);
+		else this.violations.push(`data on session ${packet.session}`);
+		return false;
 	}
 
 	#ack(pan: number, delayMs: number, completedFrame: boolean): void {

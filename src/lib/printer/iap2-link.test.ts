@@ -17,6 +17,7 @@ import {
 	encodeEaPayload,
 	encodeLinkPacket,
 	encodeLinkParams,
+	parseControlMessage,
 	parseEaPayload
 } from './iap2';
 import { Iap2Control } from './iap2-control';
@@ -137,10 +138,15 @@ describe('the control session', () => {
 		});
 	});
 
-	it('fails when the printer does not identify itself', async () => {
-		const { link, control } = setup({ ignoreControl: [MESSAGE.startIdentification] });
+	it('fails when the printer does not identify itself, and does not claim to carry on', async () => {
+		const { link, control, log } = setup({ ignoreControl: [MESSAGE.startIdentification] });
 		await link.handshake();
-		await expect(control.identify(IAP2.protocolName)).rejects.toMatchObject({ stage: 'setup', code: 'timeout' });
+		await expect(control.identify(IAP2.protocolName)).rejects.toMatchObject({
+			stage: 'setup',
+			code: 'timeout',
+			message: expect.stringMatching(/did not identify itself on its accessory link within 0\.2 s/)
+		});
+		expect(log.some((line) => /carrying on/.test(line))).toBe(false);
 	});
 
 	it('carries on when the printer sends no certificate (nothing is checked anyway)', async () => {
@@ -210,6 +216,60 @@ describe('sending', () => {
 		expect(accessory.outOfOrder).toBe(1);
 	});
 
+	it('a loss in a full window costs one resend, however many EAKs follow (each listing more)', async () => {
+		let lost = false;
+		const { accessory, link } = await ready(
+			{ eak: true, drop: (packet) => packet.session === EA && !lost && (lost = true) },
+			{ retransmitMs: 5000 }
+		);
+		// One frame in four packets: all four in flight at once, the first one lost.
+		const frame = statusFrame(1);
+		const payloads = Array.from({ length: 4 }, (_, i) => ea(frame.subarray(i * 17, (i + 1) * 17)));
+		const started = Date.now();
+		const result = await link.sendMessage(EA, payloads);
+		expect(Date.now() - started).toBeLessThan(1000);
+		const sent = accessory.hostDataPackets.filter((packet) => packet.session === EA);
+		const [first, second, third, fourth] = sent.slice(0, 4).map((packet) => packet.psn);
+		expect(accessory.eaksSent).toEqual([[second], [second, third], [second, third, fourth]]);
+		// Only the lost packet went again, and only once.
+		expect(sent.map((packet) => packet.psn)).toEqual([first, second, third, fourth, first]);
+		expect(result.retransmissions).toBe(1);
+		expect(link.stats.eaks).toBe(3);
+		expect(accessory.frames).toHaveLength(1);
+		expect(accessory.violations).toEqual([]);
+	});
+
+	it('never lets two senders past a full window', async () => {
+		const { accessory, link } = await ready({ params: { maxOutstanding: 1 }, ackDelayMs: 10 });
+		const frame = statusFrame(1);
+		const half = (i: number) => ea(frame.subarray(i * 33, (i + 1) * 33));
+		const stop = encodeControlMessage(MESSAGE.stopExternalAccessoryProtocolSession, [[0, Uint8Array.of(0, 1)]]);
+		// A frame in flight while the session is stopped, as close() can do.
+		await Promise.all([link.sendMessage(EA, [half(0), half(1)]), link.sendMessage(CONTROL, [stop])]);
+		expect(link.stats.peakOutstanding).toBe(1);
+		expect(accessory.violations).toEqual([]);
+	});
+
+	it('starts the retransmission clock when the port has taken the packet, not before', async () => {
+		const accessory = new FakeAccessory();
+		const link = new Iap2Link({
+			// A port that holds every write for 80 ms (back-pressure), then delivers it.
+			write: async (bytes) => {
+				await tick(80);
+				accessory.receive(bytes);
+			},
+			timing: { ...FAST_LINK, retransmitMs: 30 },
+			eaSessionId: IAP2.eaSessionId,
+			initialPsn: IAP2.initialPsn
+		});
+		accessory.connect((bytes) => link.receive(bytes));
+		const control = new Iap2Control(link, CONTROL, { timing: FAST_CONTROL });
+		await link.handshake();
+		await control.identify(IAP2.protocolName);
+		expect(link.stats.retransmissions).toBe(0);
+		expect(accessory.duplicates).toBe(0);
+	});
+
 	it('gives up after the cap: the link fails once, and every send after it rejects', async () => {
 		const { accessory, link } = await ready({ drop: (packet) => packet.session === EA });
 		const failed = vi.fn();
@@ -247,7 +307,7 @@ describe('receiving', () => {
 		expect(accessory.unacknowledged.size).toBe(0);
 	});
 
-	it('follows the printer’s count if its first data packet is not numbered right after its SYN', async () => {
+	it('takes a first data packet numbered like the SYN itself as the first', async () => {
 		const { accessory, link, log } = setup();
 		await link.handshake();
 		const received: Uint8Array[] = [];
@@ -258,8 +318,25 @@ describe('receiving', () => {
 		link.receive(encodeLinkPacket({ control: LINK_CONTROL.ack, psn: 1, pan: IAP2.initialPsn, session: CONTROL, payload: message }));
 		expect(received).toHaveLength(2);
 		expect(link.stats.duplicates).toBe(1);
-		expect(log.some((line) => /first data packet is numbered 0, not 1; following its count/.test(line))).toBe(true);
+		expect(log.some((line) => /first data packet is numbered 0, like its SYN; taking it as the first/.test(line))).toBe(true);
 		expect(accessory.violations).toEqual([]);
+	});
+
+	it('never skips a lost first data packet: the next one is dropped until the lost one comes again', async () => {
+		const { link } = setup();
+		await link.handshake();
+		const received: number[] = [];
+		link.onSession(CONTROL, (payload) => received.push(parseControlMessage(payload).params[0][1][0]));
+		const message = (n: number) => encodeControlMessage(MESSAGE.authenticationCertificate, [[0, Uint8Array.of(n)]]);
+		const packet = (psn: number) =>
+			encodeLinkPacket({ control: LINK_CONTROL.ack, psn, pan: IAP2.initialPsn, session: CONTROL, payload: message(psn) });
+		// The SYN was 0; packet 1 is lost and 2 arrives first.
+		link.receive(packet(2));
+		expect(received).toEqual([]);
+		expect(link.stats.outOfOrder).toBe(1);
+		link.receive(packet(1));
+		link.receive(packet(2));
+		expect(received).toEqual([1, 2]);
 	});
 
 	it('a RST from the printer fails the link', async () => {
@@ -303,6 +380,20 @@ describe('the floor under every packet', () => {
 		expect(accessory.hostPackets).toHaveLength(before);
 		// The link itself still works.
 		await expect(link.sendMessage(EA, [ea(statusFrame(1))])).resolves.toMatchObject({ packets: 1 });
+	});
+
+	it('checks every packet of a message before writing any: a refused one writes nothing', async () => {
+		const { accessory, link } = await ready();
+		const before = accessory.hostPackets.length;
+		const psnBefore = accessory.hostDataPackets.at(-1)?.psn;
+		await expect(link.sendMessage(EA, [ea(statusFrame(1)), encodeEaPayload(2, Uint8Array.of(1))])).rejects.toMatchObject({
+			code: 'forbidden'
+		});
+		await expect(link.sendMessage(EA, [ea(new Uint8Array(10)), ea(new Uint8Array(949))])).rejects.toBeInstanceOf(RangeError);
+		expect(accessory.hostPackets).toHaveLength(before);
+		// No sequence number was used up: the next packet follows on.
+		await link.sendMessage(EA, [ea(statusFrame(1))]);
+		expect(accessory.hostDataPackets.at(-1)?.psn).toBe(((psnBefore as number) + 1) & 0xff);
 	});
 
 	it('refuses data for another External Accessory session, and data on other sessions', async () => {

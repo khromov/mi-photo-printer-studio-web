@@ -103,9 +103,13 @@ export class Iap2Control {
 		await this.#send(MESSAGE.authenticationSucceeded);
 
 		await this.#send(MESSAGE.startIdentification);
-		const identification = await this.#receive(MESSAGE.identificationInformation, controlReplyMs);
+		const identification = await this.#receive(MESSAGE.identificationInformation, controlReplyMs, { required: true });
 		if (!identification) {
-			throw new Iap2Error('setup', 'timeout', 'The printer did not identify itself on its accessory link. Nothing was printed.');
+			throw new Iap2Error(
+				'setup',
+				'timeout',
+				`The printer did not identify itself on its accessory link within ${Math.round(controlReplyMs / 100) / 10} s. Nothing was printed.`
+			);
 		}
 		const protocols = listExternalAccessoryProtocols(identification.params);
 		const protocolId = findExternalAccessoryProtocol(identification.params, protocolName);
@@ -161,7 +165,9 @@ export class Iap2Control {
 			if (failure) throw failure;
 			const left = deadline - Date.now();
 			if (left <= 0) {
-				this.#log(`no ${describeMessage(id)} from the printer within ${Math.round(ms / 100) / 10} s; carrying on`);
+				if (!options.required) {
+					this.#log(`no ${describeMessage(id)} from the printer within ${Math.round(ms / 100) / 10} s; carrying on`);
+				}
 				return null;
 			}
 			await new Promise<void>((resolve) => {
