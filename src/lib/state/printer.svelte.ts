@@ -346,12 +346,19 @@ export class Printer {
 					dir: 'note',
 					text: `connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]})`
 				});
-				// Legacy: the address worked. Plaintext: the printer named its own address in
-				// device_info, so a later legacy connection has it too.
-				const known = path === 'legacy' ? mac : normalizeMac(String(this.info?.mac ?? ''));
-				if (known) {
-					this.bluetoothMac = known;
-					saveMac(known);
+				if (path === 'legacy' && mac) {
+					// The address worked: remember it.
+					this.bluetoothMac = mac;
+					saveMac(mac);
+				} else if (!loadMac()) {
+					// The printer named its own address in device_info: very likely its Bluetooth
+					// address, but unproven (USB takes it as a suggestion too). So it only fills a gap,
+					// for a later legacy connection; it never replaces an address a connection proved.
+					const reported = normalizeMac(String(this.info?.mac ?? ''));
+					if (reported) {
+						saveMac(reported);
+						this.bluetoothMac = reported;
+					}
 				}
 				return;
 			} catch (error) {

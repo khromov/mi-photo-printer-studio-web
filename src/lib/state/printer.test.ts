@@ -74,6 +74,20 @@ function serialPort() {
 	return { getInfo: () => ({}), forget: vi.fn(async () => {}) };
 }
 
+/** Where the app remembers the address (printer.svelte.ts). */
+const MAC_STORAGE_KEY = 'pocket-print.bluetooth-address';
+
+/** An in-memory localStorage holding `initial`; returns its contents. */
+function rememberedStorage(initial: Record<string, string> = {}) {
+	const items = new Map(Object.entries(initial));
+	vi.stubGlobal('localStorage', {
+		getItem: (key: string) => items.get(key) ?? null,
+		setItem: (key: string, value: string) => void items.set(key, String(value)),
+		removeItem: (key: string) => void items.delete(key)
+	});
+	return items;
+}
+
 function printerOn(options: { mac?: boolean; address?: string } = {}) {
 	const printer = new Printer();
 	printer.bluetoothSupported = true;
@@ -97,6 +111,7 @@ beforeEach(() => {
 afterEach(async () => {
 	await current?.disconnect();
 	current = null;
+	vi.unstubAllGlobals();
 });
 
 describe('Connect over Bluetooth', () => {
@@ -306,14 +321,37 @@ describe('Connect over Bluetooth', () => {
 });
 
 describe('the Bluetooth path', () => {
-	it('uses plaintext on a printer added to Mi Home even with an address remembered, and corrects that address', async () => {
+	it('uses plaintext on a printer added to Mi Home even with an address remembered, and keeps that address', async () => {
+		// A remembered address was proven by a connection; device_info's is only very likely right.
+		const stored = rememberedStorage({ [MAC_STORAGE_KEY]: OTHER_MAC });
 		current = printerOn({ address: OTHER_MAC });
 		const printer = fakePrinter({ activated: true });
 		serial.open.mockResolvedValue(printer);
 		await current.connectBluetooth();
 		expect(current.bluetoothPath).toBe('plain');
 		expect(encryptions(printer).every((type) => type === ENCRYPTION.none)).toBe(true);
+		expect(current.info?.mac).toBe(TEST_BLUETOOTH_MAC);
+		expect(current.bluetoothMac).toBe(OTHER_MAC);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(OTHER_MAC);
+	});
+
+	it("with nothing remembered, takes the address the printer reports in plaintext, for a later legacy connection", async () => {
+		const stored = rememberedStorage();
+		current = printerOn({ address: '' });
+		serial.open.mockResolvedValue(fakePrinter({ activated: true }));
+		await current.connectBluetooth();
+		expect(current.bluetoothPath).toBe('plain');
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
 		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('a working legacy connection replaces the remembered address', async () => {
+		const stored = rememberedStorage({ [MAC_STORAGE_KEY]: OTHER_MAC });
+		current = printerOn({ address: TEST_BLUETOOTH_MAC }); // typed after the app asked for it
+		serial.open.mockResolvedValue(fakePrinter());
+		await current.connectBluetooth();
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
 	});
 
 	it('switches the same link to legacy when the printer is not added to Mi Home and the address is known', async () => {
