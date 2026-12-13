@@ -26,7 +26,8 @@ number and relays bytes between it and the web page.
   app, otherwise the legacy ones keyed from its address), checked against the same hard limits
   the app uses (no firmware, reset or service commands; photo jobs only). Plaintext needs
   0.2.0 or later; with an older bridge the app keeps to the legacy frames.
-- One printer connection at a time. No network access, no accounts, nothing stored.
+- One printer connection at a time; the printer is handed to the next one only once the
+  previous link has closed. No network access, no accounts, nothing stored.
 
 ## Platforms
 

@@ -71,8 +71,12 @@ export type BridgeEvent =
 	| { type: 'hello'; bridge: string; version: string; platform: string }
 	| { type: 'printers'; printers: PairedPrinter[] }
 	| { type: 'opened'; address: string; channel: number }
-	/** The request failed, or the session is over (the socket closes after a fatal one). */
-	| { type: 'error'; message: string }
+	/**
+	 * The request failed, or the session is over (the socket closes after a fatal one). `busy`
+	 * (0.2.0 on): another session still holds the printer, or its link is still closing; the
+	 * session stays usable, so the open may be retried.
+	 */
+	| { type: 'error'; message: string; code?: 'busy' }
 	/** The Bluetooth link ended. */
 	| { type: 'closed'; reason: string };
 

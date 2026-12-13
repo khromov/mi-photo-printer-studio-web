@@ -28,7 +28,11 @@ export interface Link {
 	/** False when the helper's input is full: wait for `onDrain` before writing more. */
 	write(bytes: Uint8Array): boolean;
 	onDrain(callback: () => void): void;
-	close(): void;
+	/**
+	 * Close the link. Resolves once the helper has let go of it (exited), so a new link to the
+	 * same printer does not race the old one closing; at most ~3 s, then the helper is killed.
+	 */
+	close(): Promise<void>;
 }
 
 export interface Platform {
@@ -209,6 +213,7 @@ export function nativePlatform(baseDir: URL, platform: NodeJS.Platform = process
 					);
 				}, OPEN_TIMEOUT_MS);
 
+				const exited = new Promise<void>((done) => child.once('close', () => done()));
 				const link: Link = {
 					write: (bytes) => child.stdin.write(bytes),
 					onDrain: (callback) => void child.stdin.once('drain', callback),
@@ -216,6 +221,7 @@ export function nativePlatform(baseDir: URL, platform: NodeJS.Platform = process
 						closing = true;
 						child.stdin.end();
 						setTimeout(() => child.kill(), 3000).unref();
+						return exited;
 					}
 				};
 

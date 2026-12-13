@@ -299,7 +299,8 @@ describe('a session', () => {
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect((await second.next('error')).message).toMatch(/already in use/);
 		opened();
-		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true));
+		// Free only once the late link has been closed and its helper has let go.
+		await vi.waitFor(() => expect(platform.events).toEqual(['open', 'close', 'closed']));
 
 		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect(await second.next('opened')).toMatchObject({ address: TEST_BLUETOOTH_MAC });
@@ -319,9 +320,9 @@ describe('a session', () => {
 		await vi.waitFor(() => expect(text).toContain('"type":"opened"'), { timeout: 5000 });
 		socket.end();
 
-		// The bridge closes the link and frees the printer in the same step. (Retrying opens on a
+		// The bridge frees the printer once the link's helper has let go. (Retrying opens on a
 		// timer instead could send a second open into one session, which ends it.)
-		await vi.waitFor(() => expect(platform.printer?.closed).toBe(true), { timeout: 5000 });
+		await vi.waitFor(() => expect(platform.events).toContain('closed'), { timeout: 5000 });
 		const next = openClient(port);
 		next.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
 		expect(await next.next('opened', 5000)).toMatchObject({ address: TEST_BLUETOOTH_MAC });
@@ -342,6 +343,26 @@ describe('a session', () => {
 		await usb.next('opened');
 		usb.ws.send(encodeJsonCommand('mixed_status', {}, 1));
 		expect((await usb.next('error')).message).toMatch(/Refused by the bridge/);
+	});
+
+	it('keeps the printer until the old link has let go, answering busy meanwhile', async () => {
+		const platform = fakePlatform();
+		platform.closeDelayMs = 200;
+		const { port } = await start(platform);
+		const first = openClient(port);
+		first.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await first.next('opened');
+		first.ws.close();
+		await first.closed;
+
+		const second = openClient(port);
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		expect(await second.next('error')).toMatchObject({ code: 'busy', message: expect.stringMatching(/already in use/) });
+		await vi.waitFor(() => expect(platform.events).toContain('closed'), { timeout: 2000 });
+		second.request({ type: 'open', address: TEST_BLUETOOTH_MAC, channel: 1 });
+		await second.next('opened');
+		expect(platform.events).toEqual(['open', 'close', 'closed', 'open']);
+		second.ws.close();
 	});
 
 	it('lets one page hold the printer at a time', async () => {
