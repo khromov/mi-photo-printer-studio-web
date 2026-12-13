@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { autoBluetoothWire, legacyWireFormat, plainWireFormat } from './bluetooth';
+import { legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH, JOB } from './config';
 import {
 	DENIED_METHODS,
@@ -373,11 +373,10 @@ describe('Bluetooth floor (plaintext frames)', () => {
 		expect(() => assertSafeBluetoothFrames(wire.imageWrites(7, new Uint8Array(10))[0].bytes, null)).not.toThrow();
 	});
 
-	it('takes a connection that probes in plaintext and carries on in legacy', () => {
-		const wire = autoBluetoothWire();
-		const probe = wire.command('get_prop', ['device_info'], wire.nextId!());
-		wire.useLegacy(TEST_BLUETOOTH_MAC);
-		const status = wire.command('mixed_status', {}, 1234);
+	it('checks each frame on its own, plaintext or legacy (keeping a link to one mode is the wires\' job)', () => {
+		const plain = plainWireFormat();
+		const probe = plain.command('get_prop', ['device_info'], plain.nextId!());
+		const status = legacyWireFormat(TEST_BLUETOOTH_MAC).command('mixed_status', {}, 1234);
 		expect(() => assertSafeBluetoothFrames(probe, key)).not.toThrow();
 		expect(() => assertSafeBluetoothFrames(status, key)).not.toThrow();
 		expect(() => assertSafeBluetoothFrames(new Uint8Array([...probe, ...status]), key)).not.toThrow();

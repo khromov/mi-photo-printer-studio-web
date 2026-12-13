@@ -18,11 +18,12 @@
  * request waiting for a reply (the client's `errorEvents`). After the image, `job_info`
  * polling as on USB.
  *
- * Which path: `autoBluetoothWire` starts in plaintext. A printer that was never added to
- * Mi Home answers that with `event.rpt_err` -8201 (`isNotActivatedRefusal`); the connection
- * then switches to legacy on the same link, if the address is known. With the address, any
- * failed plaintext probe switches (see printer.svelte.ts), and the plaintext phase can read
- * a type-2 answer too.
+ * One wire per link, never both: the printer fixes each RFCOMM connection's mode with the
+ * first frame it gets on it (plaintext or legacy) and refuses every frame of the other kind
+ * on that connection, with a plaintext `event.rpt_err` -8201. A fresh connection starts over.
+ * Which path a printer takes is found by probing in plaintext on one link and, if that fails,
+ * opening a fresh link for legacy (printer.svelte.ts). A printer that was never added to Mi
+ * Home refuses the probe with -8201 (`isNotActivatedRefusal`).
  *
  * Verified on a real 1S (firmware 2.1.2_0015): status, device info and printing a photo on
  * both paths (macOS, through the bridge's RFCOMM helper), and on the legacy path from the app
@@ -44,7 +45,6 @@ import {
 	decodePlainResponse,
 	deriveLegacyKey,
 	hexPreview,
-	legacyRc4,
 	nextSequence
 } from './hannto';
 import type { ImageWrite, WireFormat } from './protocol';
@@ -52,7 +52,10 @@ import type { ImageWrite, WireFormat } from './protocol';
 /** Log every this-many-th image write (plus the first and the last). */
 const LOG_EVERY_WRITES = 25;
 
-/** The `event.rpt_err` code an unactivated 1S answers every plaintext command with. */
+/**
+ * The `event.rpt_err` code of a refusal: an unactivated 1S answers every plaintext command
+ * with it, and any 1S a frame of the wrong mode for the connection, or with the wrong key.
+ */
 export const NOT_ACTIVATED_CODE = -8201;
 
 export type BluetoothPath = 'plain' | 'legacy';
@@ -62,24 +65,6 @@ export interface BluetoothWireOptions {
 	chunkSize?: number;
 	/** File frames per write (default BLUETOOTH.framesPerWrite). */
 	framesPerWrite?: number;
-}
-
-export interface LegacyWireOptions extends BluetoothWireOptions {
-	/**
-	 * The link probed in plaintext before (autoBluetoothWire). A plaintext (type-0) -8201 can
-	 * then only be a late answer to that probe: legacy commands are answered in type-2 frames,
-	 * refusals included. It is noted and dropped, so it cannot fail a legacy request.
-	 */
-	afterPlaintextProbe?: boolean;
-}
-
-export interface PlainWireOptions extends BluetoothWireOptions {
-	/**
-	 * The printer's address, if known. A type-2 frame arriving in plaintext (a printer not added
-	 * to Mi Home might answer the probe that way) is then decrypted with its legacy key, so the
-	 * refusal is recognised. Nothing sent depends on it.
-	 */
-	mac?: string | null;
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -131,16 +116,6 @@ function jsonReader(): (bytes: Uint8Array) => string | null {
 	};
 }
 
-/** `json` is the -8201 refusal (`{"method":"event.rpt_err","params":{"code":-8201,…}}`). */
-function isNotActivatedEvent(json: string): boolean {
-	try {
-		const event = JSON.parse(json) as { method?: unknown; params?: { code?: unknown } } | null;
-		return event?.method === 'event.rpt_err' && event.params?.code === NOT_ACTIVATED_CODE;
-	} catch {
-		return false;
-	}
-}
-
 function unreadableNote(frame: Frame, reason: string): string {
 	return (
 		`unreadable frame (channel ${frame.channel}, encryption ${frame.encryption}, ` +
@@ -153,7 +128,7 @@ function unreadableNote(frame: Frame, reason: string): string {
  * wrong address means the printer cannot decrypt anything). Throws a RangeError for a malformed
  * address. One instance per connection: it holds the frame parser and the request sequence.
  */
-export function legacyWireFormat(mac: string, options: LegacyWireOptions = {}): WireFormat {
+export function legacyWireFormat(mac: string, options: BluetoothWireOptions = {}): WireFormat {
 	const key = deriveLegacyKey(mac);
 	const chunkSize = options.chunkSize ?? BLUETOOTH.legacyFileChunkSize;
 	const framesPerWrite = Math.max(1, options.framesPerWrite ?? BLUETOOTH.framesPerWrite);
@@ -195,15 +170,6 @@ export function legacyWireFormat(mac: string, options: LegacyWireOptions = {}): 
 				// Seen live: mid-print the 1S sends some events in plain text while the frame
 				// still says type 2. A JSON body that is already plain text is taken as is.
 				json ??= asJson(frame.body);
-				const lateProbeRefusal =
-					json !== null &&
-					options.afterPlaintextProbe === true &&
-					frame.encryption === ENCRYPTION.none &&
-					isNotActivatedEvent(json);
-				if (lateProbeRefusal) {
-					notes.push('ignored a plaintext -8201: a late answer to the plaintext probe');
-					continue;
-				}
 				if (json !== null) {
 					text += json;
 					decryptedAny = true;
@@ -226,13 +192,11 @@ export function legacyWireFormat(mac: string, options: LegacyWireOptions = {}): 
 }
 
 /**
- * The plaintext wire, for a printer added to the Mi Home app. Needs no address (see
- * `PlainWireOptions.mac` for what one adds). One instance per connection: it holds the frame
- * parser and the sequence that numbers every frame, JSON and file alike, and that is also each
- * request's `id`. Throws a RangeError for a malformed address.
+ * The plaintext wire, for a printer added to the Mi Home app. Needs no address. One instance
+ * per connection: it holds the frame parser and the sequence that numbers every frame, JSON
+ * and file alike, and that is also each request's `id`.
  */
-export function plainWireFormat(options: PlainWireOptions = {}): WireFormat {
-	const key = options.mac ? deriveLegacyKey(options.mac) : null;
+export function plainWireFormat(options: BluetoothWireOptions = {}): WireFormat {
 	const chunkSize = options.chunkSize ?? BLUETOOTH.plainFileChunkSize;
 	const framesPerWrite = Math.max(1, options.framesPerWrite ?? BLUETOOTH.framesPerWrite);
 	const reader = new FrameReader();
@@ -271,11 +235,9 @@ export function plainWireFormat(options: PlainWireOptions = {}): WireFormat {
 				if (frame.encryption === ENCRYPTION.none) {
 					json = asJson(decodePlainResponse(frame));
 				} else {
-					// Not expected from a printer that takes plaintext. One that does not may refuse
-					// in a type-2 frame, readable with the address's key; a frame labelled type 2
-					// that holds plain JSON (seen on the legacy path mid-print) is read as is.
-					if (key && frame.encryption === ENCRYPTION.legacyRc4) json = asJson(legacyRc4(key, frame.body));
-					json ??= asJson(frame.body);
+					// Not expected on this path (refusals come in plaintext too); a frame labelled
+					// otherwise that holds plain JSON (seen on the legacy path mid-print) is read.
+					json = asJson(frame.body);
 					reason = `encryption type ${frame.encryption} is not the plaintext path`;
 				}
 				if (json !== null) text += json;
@@ -293,59 +255,11 @@ export function plainWireFormat(options: PlainWireOptions = {}): WireFormat {
 	};
 }
 
-/** A Bluetooth wire that starts in plaintext and can fall back to legacy on the same link. */
-export interface AutoBluetoothWire extends WireFormat {
-	/** The path in use now. */
-	readonly path: BluetoothPath;
-	/**
-	 * Carry on in legacy, with the key from `mac` (the printer refused plaintext). Call it only
-	 * between requests. Throws a RangeError for a malformed address.
-	 */
-	useLegacy(mac: string): void;
-}
-
 /**
- * The wire for a Bluetooth connection whose path is not known yet: plaintext first (the
- * official plugin starts every connection that way), legacy once `useLegacy` is called. The
- * client holds this one object throughout; it hands everything to the wire of the current path.
- * `options.mac`, if known, lets the plaintext phase read a refusal sent in a type-2 frame.
- */
-export function autoBluetoothWire(options: PlainWireOptions = {}): AutoBluetoothWire {
-	let path: BluetoothPath = 'plain';
-	let current = plainWireFormat(options);
-	return {
-		link: 'bluetooth',
-		get job() {
-			return current.job;
-		},
-		get errorEvents() {
-			return current.errorEvents;
-		},
-		get commandLabel() {
-			return current.commandLabel;
-		},
-		get writeTimeoutMs() {
-			return current.writeTimeoutMs;
-		},
-		get nextId() {
-			return current.nextId;
-		},
-		get path() {
-			return path;
-		},
-		useLegacy(mac) {
-			current = legacyWireFormat(mac, { ...options, afterPlaintextProbe: true });
-			path = 'legacy';
-		},
-		command: (method, params, id) => current.command(method, params, id),
-		receive: (chunk) => current.receive(chunk),
-		imageWrites: (jobId, jpeg) => current.imageWrites(jobId, jpeg)
-	};
-}
-
-/**
- * True for the answer an unactivated printer (never added to Mi Home) gives a well-formed
- * plaintext command: the request failed with `event.rpt_err` -8201 "json parse error".
+ * True for a request refused with `event.rpt_err` -8201 "json parse error". To a well-formed
+ * plaintext command as the first frame of a fresh link, that is the answer of a printer never
+ * added to Mi Home. (Later on a link it can also mean the wrong mode or, for legacy, the wrong
+ * key: the printer answers all three the same way, in a plaintext frame.)
  */
 export function isNotActivatedRefusal(error: unknown): boolean {
 	if (!isPrinterError(error, 'rpc')) return false;

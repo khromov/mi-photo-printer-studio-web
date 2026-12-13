@@ -9,9 +9,9 @@
  * `connectBluetooth`). The same client and allowlist serve all of them.
  */
 import {
-	autoBluetoothWire,
 	isNotActivatedRefusal,
 	legacyWireFormat,
+	plainWireFormat,
 	type BluetoothPath
 } from '../printer/bluetooth';
 import type { PairedPrinter } from '../printer/bridge-protocol';
@@ -90,6 +90,12 @@ export interface JobView {
  * address is known for the legacy path. Not a failure of the port: the printer answered on it.
  */
 class AddressNeeded extends Error {}
+
+/**
+ * Thrown by the plaintext probe when the address is known and the probe failed: the link is
+ * closed, and a fresh one is opened for the legacy path.
+ */
+class ReconnectForLegacy extends Error {}
 
 /** Shown when the address is needed. The field appears with it. */
 export const ADDRESS_NEEDED =
@@ -307,10 +313,11 @@ export class Printer {
 	 * Once a link is open, the path is detected (`#attachBluetooth`): `device_info` in plaintext
 	 * first. A printer added to the Mi Home app answers it, and the connection stays plaintext.
 	 * One that was not answers `event.rpt_err` -8201. If the address is known (the bridge's
-	 * pairing, remembered, from USB, or typed), the same link then carries on in legacy, and so
-	 * it does after any other failed probe but a closed link. If it is not known, -8201 stops
-	 * the connection and asks for it (`addressNeeded`); the next press reuses the port without
-	 * the chooser.
+	 * pairing, remembered, from USB, or typed), the app then closes that link and opens a fresh
+	 * one for legacy (the printer fixes each link's mode with its first frame), and so it does
+	 * after any other failed probe but a closed link. If it is not known, -8201 stops the
+	 * connection and asks for it (`addressNeeded`); the next press reuses the port without the
+	 * chooser.
 	 *
 	 * Must be called from a click: the direct route may show the browser's port chooser.
 	 */
@@ -345,8 +352,10 @@ export class Printer {
 			/** What the probe found out on this port, should the connection fail after it. */
 			const seen: ProbeOutcome = { printer: false, refused: false };
 			try {
-				const transport = await WebSerialTransport.open(port, mac);
-				const path = await this.#attachBluetooth(transport, mac, true, seen);
+				// Legacy after a failed probe needs a fresh link: the same port, opened again.
+				const open = (fresh: boolean) =>
+					fresh ? WebSerialTransport.reopen(port, mac) : WebSerialTransport.open(port, mac);
+				const path = await this.#attachBluetooth(open, mac, true, seen);
 				this.bluetoothRoute = 'direct';
 				this.#record({
 					at: Date.now(),
@@ -358,9 +367,8 @@ export class Printer {
 					this.bluetoothMac = mac;
 					saveMac(mac);
 				} else if (!loadMac()) {
-					// The printer named its own address in device_info: very likely its Bluetooth
-					// address, but unproven (USB takes it as a suggestion too). So it only fills a gap,
-					// for a later legacy connection; it never replaces an address a connection proved.
+					// The printer named its own Bluetooth address in device_info. It fills a gap, for
+					// a later legacy connection; it never replaces an address a connection proved.
 					const reported = normalizeMac(String(this.info?.mac ?? ''));
 					if (reported) {
 						saveMac(reported);
@@ -470,15 +478,24 @@ export class Printer {
 	}
 
 	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
-		const transport = await session.open(printer.address);
 		// A bridge before 0.2.0 ends the session on a plaintext frame: legacy only, through it.
-		const path = await this.#attachBluetooth(transport, printer.address, session.plaintext);
+		// Legacy after a failed probe needs a fresh link: the bridge takes one open per session,
+		// so `reopen` goes through a new session (waiting while the old link closes).
+		let reopened: BridgeSession | null = null;
+		const open = async (fresh: boolean) => {
+			if (!fresh) return session.open(printer.address);
+			const next = await session.reopen(printer.address);
+			reopened = next.session;
+			return next.transport;
+		};
+		const path = await this.#attachBluetooth(open, printer.address, session.plaintext);
 		this.bluetoothRoute = 'bridge';
 		this.#record({
 			at: Date.now(),
 			dir: 'note',
 			text:
 				`connected over Bluetooth through the bridge ${session.version} (${PATH_NAME[path]}` +
+				`${reopened ? ', on a fresh link' : ''}` +
 				`${session.plaintext ? '' : '; this bridge version takes only the legacy path'})`
 		});
 		// From the pairing, so it is right: the direct route can use it next time.
@@ -598,52 +615,62 @@ export class Printer {
 	}
 
 	/**
-	 * Talk to the printer over the Bluetooth `transport` and return the path it took. With
-	 * `plaintext`, detect it (see `connectBluetooth`): `device_info` in plaintext first; a
-	 * reply keeps the connection plaintext. With `mac`, any other outcome but a closed link
-	 * switches the same link to legacy, whose own requests then decide: -8201 is the expected
-	 * one, but a printer not added to Mi Home has never been watched answering in every way (a
-	 * refusal it sends encrypted is read with `mac`'s key; silence or an unreadable answer just
-	 * times out). Without `mac`, -8201 throws AddressNeeded and anything else fails the
-	 * connection, as a port that is not the printer. `seen` records what the probe found, for
-	 * the caller to act on if the connection fails later. Without `plaintext` (an old bridge),
-	 * legacy from the start; `mac` is then required.
+	 * Connect over Bluetooth and return the path taken. `open(false)` opens the first link,
+	 * `open(true)` a fresh one to the same printer.
+	 *
+	 * The printer fixes each link's mode with the first frame it gets on it and refuses frames
+	 * of the other kind there (a plaintext -8201), so a link never carries both: the probe gets
+	 * a link of its own. With `plaintext`, `device_info` in plaintext first; a reply keeps that
+	 * link, plaintext. With `mac`, any other outcome but the link closing (-8201 from a printer
+	 * not added to Mi Home, silence, an unreadable answer) closes it and opens a fresh link in
+	 * legacy from its first frame, whose own requests then decide. Without `mac`, -8201 throws
+	 * AddressNeeded and anything else fails the connection, as a port that is not the printer.
+	 * `seen` records what the probe found, for the caller to act on if the connection fails
+	 * later. Without `plaintext` (an old bridge), legacy from the first frame; `mac` is then
+	 * required.
 	 */
 	async #attachBluetooth(
-		transport: Transport,
+		open: (fresh: boolean) => Promise<Transport>,
 		mac: string | null,
 		plaintext: boolean,
 		seen: ProbeOutcome = { printer: false, refused: false }
 	): Promise<BluetoothPath> {
-		if (!plaintext) {
-			if (!mac) throw new AddressNeeded();
-			await this.#attach(transport, legacyWireFormat(mac));
-			this.bluetoothPath = 'legacy';
-			return 'legacy';
-		}
-		const wire = autoBluetoothWire({ mac });
-		await this.#attach(transport, wire, async (client) => {
+		if (!plaintext && !mac) throw new AddressNeeded();
+		let fresh = false;
+		if (plaintext) {
 			try {
-				const info = await client.getDeviceInfo();
-				seen.printer = true;
-				return info;
+				await this.#attach(await open(false), plainWireFormat(), (client) => this.#probe(client, mac, seen));
+				this.bluetoothPath = 'plain';
+				return 'plain';
 			} catch (error) {
-				const refused = isNotActivatedRefusal(error);
-				if (client.closed || (!mac && !refused)) throw error;
-				seen.printer ||= refused;
-				seen.refused ||= refused;
-				const why = refused
-					? 'the printer refused plaintext (-8201): it is not added to the Mi Home app'
-					: `the plaintext probe did not work (${describe(error)})`;
-				const next = mac ? 'carrying on with the legacy path' : 'its Bluetooth address is needed';
-				this.#record({ at: Date.now(), dir: 'note', text: `${why}; ${next}` });
-				if (!mac) throw new AddressNeeded();
-				wire.useLegacy(mac);
-				return null;
+				if (!(error instanceof ReconnectForLegacy)) throw error;
 			}
-		});
-		this.bluetoothPath = wire.path;
-		return wire.path;
+			// #attach closed the probe's link before passing that on.
+			fresh = true;
+		}
+		await this.#attach(await open(fresh), legacyWireFormat(mac as string));
+		this.bluetoothPath = 'legacy';
+		return 'legacy';
+	}
+
+	/** The plaintext probe on a link of its own; see `#attachBluetooth`. */
+	async #probe(client: PrinterClient, mac: string | null, seen: ProbeOutcome): Promise<DeviceInfo> {
+		try {
+			const info = await client.getDeviceInfo();
+			seen.printer = true;
+			return info;
+		} catch (error) {
+			const refused = isNotActivatedRefusal(error);
+			if (client.closed || (!mac && !refused)) throw error;
+			seen.printer ||= refused;
+			seen.refused ||= refused;
+			const why = refused
+				? 'the printer refused plaintext (-8201): it is not added to the Mi Home app'
+				: `the plaintext probe did not work (${describe(error)})`;
+			const next = mac ? 'reconnecting for the legacy path' : 'its Bluetooth address is needed';
+			this.#record({ at: Date.now(), dir: 'note', text: `${why}; ${next}` });
+			throw mac ? new ReconnectForLegacy() : new AddressNeeded();
+		}
 	}
 
 	/**

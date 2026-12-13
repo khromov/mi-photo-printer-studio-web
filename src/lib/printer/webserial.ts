@@ -145,6 +145,28 @@ export class WebSerialTransport implements Transport {
 		return new WebSerialTransport(port, key);
 	}
 
+	/**
+	 * Open `port` again right after a transport on it was closed: a fresh RFCOMM link to the
+	 * same printer, without the chooser (the printer fixes each link's mode with its first
+	 * frame, so a link that carried plaintext cannot go on in legacy). The system may need a
+	 * moment to let go of the old link, so an open that fails is retried for a short while.
+	 */
+	static async reopen(
+		port: SerialPortLike,
+		mac: string | null,
+		options: { timeoutMs?: number; retryMs?: number } = {}
+	): Promise<WebSerialTransport> {
+		const deadline = Date.now() + (options.timeoutMs ?? 3000);
+		for (;;) {
+			try {
+				return await WebSerialTransport.open(port, mac);
+			} catch (error) {
+				if (!(error instanceof PrinterError && error.code === 'transport') || Date.now() >= deadline) throw error;
+				await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 300));
+			}
+		}
+	}
+
 	start(onData: (chunk: Uint8Array) => void, onClose: (error?: Error) => void): void {
 		if (this.#onData) throw new Error('transport already started');
 		this.#onData = onData;

@@ -5,12 +5,18 @@
  * real 1S, stays silent for methods it does not know (exactly like the firmware), and records
  * everything written to it.
  *
- * With `bluetoothMac` it speaks Bluetooth frames instead (hannto.ts), as a 1S with that address:
- * it decrypts legacy type-2 frames and answers in type-2 frames, collects file frames, and,
- * like the firmware, answers a command it cannot decrypt or parse with `event.rpt_err` -8201.
- * Plaintext (type-0) frames depend on `activated`: a printer added to the Mi Home app answers
- * them in plaintext; one that was not (the default) answers every one with -8201, readable
- * unless `plaintextRefusal` says otherwise.
+ * With `bluetoothMac` it speaks Bluetooth frames instead (hannto.ts), as one RFCOMM connection
+ * to a 1S with that address (a new instance is a new connection). As seen live:
+ *
+ *   - the first frame fixes the connection's mode: plaintext (type 0) or legacy (type 2); every
+ *     frame of the other kind is refused, and a new connection starts over
+ *   - legacy frames are decrypted with the address's key and answered in type-2 frames
+ *   - plaintext frames are answered in plaintext if the printer was added to the Mi Home app
+ *     (`activated`); otherwise (the default) every one is refused
+ *   - every refusal (wrong mode, wrong key, not activated, unparseable) is the same plaintext
+ *     (type-0) `event.rpt_err` -8201
+ *
+ * It also collects file frames.
  *
  * Deliberately not guarded by guard.ts: tests use it to prove that the protocol layer alone
  * never writes a forbidden frame.
@@ -114,11 +120,10 @@ export interface FakePrinterOptions {
 	 */
 	activated?: boolean;
 	/**
-	 * Bluetooth, not activated: how plaintext frames are refused. 'plain' (default): a readable
-	 * type-0 -8201. 'rc4': the same -8201 in a type-2 frame under the printer's key, which only
-	 * a client that knows the address can read. 'silent': no answer at all.
+	 * Bluetooth, not activated: no answer at all to plaintext frames, instead of the -8201 seen
+	 * live. (They still fix the connection's mode.)
 	 */
-	plaintextRefusal?: 'plain' | 'rc4' | 'silent';
+	silentToPlaintext?: boolean;
 	/** Bluetooth: end every plaintext reply body with a NUL, as a C sender might. */
 	nulTerminatedReplies?: boolean;
 	/** Bluetooth: methods answered with `event.rpt_err` (no id) instead of a reply. */
@@ -190,6 +195,8 @@ export class FakePrinter implements Transport {
 	#job: FakeJob | null = null;
 	/** Bluetooth: how the frame being answered came in; replies and events go back the same way. */
 	#replyPath: { encryption: number; msgSn: number } = { encryption: ENCRYPTION.legacyRc4, msgSn: 0 };
+	/** Bluetooth: this connection's mode, fixed by its first frame. */
+	#mode: 'plain' | 'legacy' | null = null;
 
 	constructor(options: FakePrinterOptions = {}) {
 		this.#options = options;
@@ -312,20 +319,24 @@ export class FakePrinter implements Transport {
 			this.bluetoothFrames.push(frame);
 			this.#replyPath = { encryption: frame.encryption, msgSn: frame.msgSn };
 			const plaintext = frame.encryption === ENCRYPTION.none;
-			if (!(frame.encryption === ENCRYPTION.legacyRc4 || (plaintext && this.#options.activated))) {
-				// Plaintext on a printer not added to Mi Home, or the DH/AES types: -8201, sent the
-				// way the command came (so plaintext: readable without the address), unless
-				// plaintextRefusal says to encrypt it or to stay silent.
-				const refusal = plaintext ? (this.#options.plaintextRefusal ?? 'plain') : 'plain';
-				if (refusal === 'silent') continue;
-				if (refusal === 'rc4') this.#replyPath = { encryption: ENCRYPTION.legacyRc4, msgSn: 0 };
-				this.#reply(PARSE_ERROR_EVENT);
+			if (!plaintext && frame.encryption !== ENCRYPTION.legacyRc4) {
+				this.#refuse(); // the DH/AES types
+				continue;
+			}
+			this.#mode ??= plaintext ? 'plain' : 'legacy';
+			if (plaintext !== (this.#mode === 'plain')) {
+				this.#refuse(); // not this connection's mode
+				continue;
+			}
+			if (plaintext && !this.#options.activated) {
+				if (!this.#options.silentToPlaintext) this.#refuse();
 				continue;
 			}
 			// Taken as is: image bytes may well end in zeros, and a JSON command must not.
 			const plain = plaintext ? frame.body.slice() : decodeLegacyResponse(frame, key);
 			if (frame.channel === CHANNEL.json) {
-				if (!this.#handleJson(new TextDecoder().decode(plain))) this.#reply(PARSE_ERROR_EVENT);
+				// A wrong key gives bytes that are not JSON.
+				if (!this.#handleJson(new TextDecoder().decode(plain))) this.#refuse();
 			} else if (frame.channel === CHANNEL.file && plain.length >= 4) {
 				const jobId = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0, true);
 				const payload = plain.subarray(4);
@@ -352,7 +363,7 @@ export class FakePrinter implements Transport {
 		const { method, params, id } = command;
 		if (this.silentMethods.has(method)) return true;
 		if (this.#options.errorEventMethods?.includes(method)) {
-			this.#reply(PARSE_ERROR_EVENT);
+			this.#refuse();
 			return true;
 		}
 
@@ -442,6 +453,12 @@ export class FakePrinter implements Transport {
 		}
 		job.received += payload.length;
 		this.#send(`cmd data EXTLEN=${extLen} OK`);
+	}
+
+	/** -8201, always in a plaintext frame over Bluetooth (as seen live, whatever the mode). */
+	#refuse(): void {
+		this.#replyPath = { encryption: ENCRYPTION.none, msgSn: 0 };
+		this.#reply(PARSE_ERROR_EVENT);
 	}
 
 	#reply(reply: unknown): void {

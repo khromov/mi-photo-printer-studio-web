@@ -230,8 +230,9 @@ function assertBluetoothFrame(frame: Frame, key: Uint8Array | null): void {
  * Throws a `forbidden` PrinterError unless `bytes` is nothing but whole, well-formed Hannto
  * frames of the two paths this app speaks: plaintext (type 0) or legacy (type 2), each either a
  * JSON command on channel 1, whose body (decrypted, for type 2) passes exactly the checks a USB
- * "cmd json" frame gets, or image data on channel 2. One write may mix the two paths; a
- * connection that probes in plaintext and carries on in legacy does.
+ * "cmd json" frame gets, or image data on channel 2. Each frame is checked on its own: the
+ * printer itself refuses a frame of the other mode on a link (bluetooth.ts), so keeping a link
+ * to one mode is the wires' job, not this floor's.
  *
  * `key` is the legacy key of the printer the transport is talking to, or null when its address
  * is not known: then every legacy frame is refused, since there is no way to read it.

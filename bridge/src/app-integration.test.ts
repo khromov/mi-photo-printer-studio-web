@@ -7,7 +7,7 @@
  * Node's WebSocket stands in for the browser's (with the Origin a dev page would send).
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { autoBluetoothWire, isNotActivatedRefusal, legacyWireFormat } from '../../src/lib/printer/bluetooth';
+import { isNotActivatedRefusal, legacyWireFormat, plainWireFormat } from '../../src/lib/printer/bluetooth';
 import { BLUETOOTH } from '../../src/lib/printer/config';
 import { isPrinterError } from '../../src/lib/printer/errors';
 import { BRIDGE_NOT_RUNNING, BridgeSession, type BridgeSessionOptions } from '../../src/lib/printer/local-bridge';
@@ -97,9 +97,8 @@ describe('Bluetooth through the local bridge', () => {
 		const options = await start(fakePlatform({ activated: true, jobId: 4 }), VERSION);
 		const session = await BridgeSession.connect(options);
 		const transport = await session.open(TEST_BLUETOOTH_MAC);
-		const wire = autoBluetoothWire();
 		const client = new PrinterClient(transport, {
-			wire,
+			wire: plainWireFormat(),
 			timing: { rpcMs: 1000, pollIntervalMs: 5, ackSettleMs: 20 }
 		});
 		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
@@ -107,7 +106,7 @@ describe('Bluetooth through the local bridge', () => {
 		const image = jpeg(5000);
 		await expect(client.print(image)).resolves.toMatchObject({ jobId: 4, jobState: 'finished' });
 		const printer = options.platform.printer!;
-		expect(wire.path).toBe('plain');
+		expect(options.platform.printers).toHaveLength(1);
 		expect(printer.receivedImage).toEqual(image);
 		expect(printer.fileFrames[0].payload.length).toBe(BLUETOOTH.plainFileChunkSize);
 		expect(printer.bluetoothFrames.every((frame) => frame.encryption === ENCRYPTION.none)).toBe(true);
@@ -115,18 +114,40 @@ describe('Bluetooth through the local bridge', () => {
 		await client.close();
 	});
 
-	it('falls back to legacy on the same bridge session for a printer not added to Mi Home', async () => {
-		const options = await start(fakePlatform(), VERSION);
-		const session = await BridgeSession.connect(options);
-		const transport = await session.open(TEST_BLUETOOTH_MAC);
-		const wire = autoBluetoothWire();
-		const client = new PrinterClient(transport, { wire, timing: { rpcMs: 1000 } });
-		expect(isNotActivatedRefusal(await client.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
-		wire.useLegacy(TEST_BLUETOOTH_MAC);
+	it('reconnects for legacy through a new session, waiting while the bridge still closes the old link', async () => {
+		const platform = fakePlatform();
+		// The old link's helper takes a while to let go: the bridge answers "busy" until then.
+		platform.closeDelayMs = 300;
+		const options = await start(platform, VERSION);
+		const session = await BridgeSession.connect({ ...options, busyRetryMs: 20 });
+		const probe = new PrinterClient(await session.open(TEST_BLUETOOTH_MAC), {
+			wire: plainWireFormat(),
+			timing: { rpcMs: 1000 }
+		});
+		expect(isNotActivatedRefusal(await probe.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
+		await probe.close();
+
+		const { session: next, transport } = await session.reopen(TEST_BLUETOOTH_MAC);
+		const client = new PrinterClient(transport, { wire: legacyWireFormat(TEST_BLUETOOTH_MAC), timing: { rpcMs: 1000 } });
 		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
-		expect(options.platform.opens).toHaveLength(1);
-		expect(options.platform.printer!.bluetoothFrames.map((frame) => frame.encryption)).toEqual([0, 2]);
+		expect(next).not.toBe(session);
+		// A fresh link, opened only once the old one was gone; one mode each.
+		expect(platform.events).toEqual(['open', 'close', 'closed', 'open']);
+		expect(platform.printers.map((printer) => printer.bluetoothFrames.map((frame) => frame.encryption))).toEqual([
+			[0],
+			[2]
+		]);
 		await client.close();
+	});
+
+	it('gives up reconnecting when the printer stays busy (another page holds it)', async () => {
+		const options = await start(fakePlatform(), VERSION);
+		const other = await BridgeSession.connect(options);
+		await other.open(TEST_BLUETOOTH_MAC);
+		const session = await BridgeSession.connect({ ...options, busyTimeoutMs: 200, busyRetryMs: 20 });
+		const error = await session.reopen(TEST_BLUETOOTH_MAC).catch((e: unknown) => e);
+		expect((error as Error).message).toMatch(/already in use/);
+		other.close();
 	});
 
 	it('says so when the bridge is not running', async () => {

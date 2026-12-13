@@ -1,30 +1,30 @@
 /**
  * PrinterClient over the Bluetooth wires, against the fake printer in Bluetooth mode: legacy
- * (type-2 frames both ways), plaintext (type 0, a printer added to Mi Home), and the automatic
- * wire that probes in plaintext and falls back to legacy. Nothing here touches a real port. The
- * address is the made-up TEST_BLUETOOTH_MAC.
+ * (type-2 frames both ways) and plaintext (type 0, a printer added to Mi Home), each on a link
+ * of its own, since the printer fixes a link's mode with its first frame. Nothing here touches
+ * a real port. The address is the made-up TEST_BLUETOOTH_MAC.
  */
 import { describe, expect, it } from 'vitest';
-import {
-	NOT_ACTIVATED_CODE,
-	autoBluetoothWire,
-	isNotActivatedRefusal,
-	legacyWireFormat,
-	plainWireFormat
-} from './bluetooth';
+import { NOT_ACTIVATED_CODE, isNotActivatedRefusal, legacyWireFormat, plainWireFormat } from './bluetooth';
 import { BLUETOOTH, JOB } from './config';
 import { PrinterError, isPrinterError } from './errors';
 import { assertSafeBluetoothFrames } from './guard';
-import { CHANNEL, ENCODING, ENCRYPTION, INTERACTIVE, deriveLegacyKey, encodeFrame, parseFrames } from './hannto';
-import { PrinterClient } from './protocol';
-import type { Transport } from './transport';
 import {
-	FakePrinter,
-	PARSE_ERROR_EVENT,
-	SAMPLE_DEVICE_INFO,
-	SAMPLE_STATUS,
-	TEST_BLUETOOTH_MAC
-} from './test-utils';
+	CHANNEL,
+	ENCODING,
+	ENCRYPTION,
+	FrameReader,
+	INTERACTIVE,
+	buildLegacyJsonFrame,
+	buildPlainJsonFrame,
+	decodeLegacyResponse,
+	deriveLegacyKey,
+	encodeFrame,
+	parseFrames
+} from './hannto';
+import { PrinterClient, type WireFormat } from './protocol';
+import type { Transport } from './transport';
+import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import type { WireLogEntry } from './types';
 
 const OTHER_MAC = '02:11:22:33:44:55';
@@ -115,15 +115,36 @@ describe('PrinterClient over Bluetooth', () => {
 	});
 
 	it('with the wrong address, fails at once and says to check the address', async () => {
-		// The printer cannot decrypt the command and answers -8201, under its own key, which the
-		// client cannot decrypt either.
-		const { printer, client, log } = setup({}, OTHER_MAC);
+		// The printer cannot decrypt the command and refuses it with a plaintext -8201 (seen live).
+		const { printer, client } = setup({}, OTHER_MAC);
 		const started = Date.now();
+		const error = await client.getStatus().catch((e: unknown) => e);
+		expect(isPrinterError(error, 'rpc')).toBe(true);
+		expect((error as Error).message).toMatch(/-8201.*check the address/);
+		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
+		expect(printer.commands).toEqual([]);
+	});
+
+	it('fails at once on a first reply that does not decrypt, and says to check the address', async () => {
+		const { printer, client, log } = setup({ silentMethods: ['mixed_status'] });
+		injectAfterNextSend(
+			printer,
+			encodeFrame({
+				channel: CHANNEL.json,
+				interactive: INTERACTIVE.response,
+				encoding: ENCODING.json,
+				arcMsgSn: 0,
+				msgSn: 0,
+				packageTotal: 1,
+				packageNumber: 1,
+				encryption: ENCRYPTION.legacyRc4,
+				split: false,
+				body: Uint8Array.from({ length: 40 }, (_, i) => (i * 97 + 13) & 0xff)
+			})
+		);
 		const error = await client.getStatus().catch((e: unknown) => e);
 		expect(isPrinterError(error, 'unexpected-reply')).toBe(true);
 		expect((error as Error).message).toMatch(/could not be decrypted.*Check the Bluetooth address/);
-		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
-		expect(printer.commands).toEqual([]);
 		expect(log.some((entry) => /unreadable frame/.test(entry.text))).toBe(true);
 	});
 
@@ -460,99 +481,116 @@ describe('PrinterClient over Bluetooth plaintext (a printer added to Mi Home)', 
 	});
 });
 
-describe('finding the path: plaintext first, legacy for a printer not added to Mi Home', () => {
-	it('stays plaintext on a printer added to Mi Home', async () => {
-		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true });
-		const wire = autoBluetoothWire();
-		const client = new PrinterClient(printer, { wire, timing: FAST });
-		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
-		await client.getStatus();
-		expect(wire.path).toBe('plain');
-		expect(printer.bluetoothFrames.map((frame) => frame.encryption)).toEqual([0, 0]);
-	});
+describe('one mode per link: plaintext and legacy never share one', () => {
+	const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
+	const plainStatus = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
+	const plainDeviceInfo = buildPlainJsonFrame('{"method":"get_prop","params":["device_info"],"id":2}', 2);
+	const legacyStatus = buildLegacyJsonFrame('{"method":"mixed_status","params":{},"id":3}', key, 1);
+	const wrongKeyStatus = buildLegacyJsonFrame(
+		'{"method":"mixed_status","params":{},"id":4}',
+		deriveLegacyKey(OTHER_MAC),
+		1
+	);
 
-	it('is refused with -8201 by one that was not, at once, and carries on in legacy on the same link', async () => {
-		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
-		const wire = autoBluetoothWire();
-		const client = new PrinterClient(printer, { wire, timing: FAST, firstId: 700 });
-		const started = Date.now();
-		const refusal = await client.getDeviceInfo().catch((e: unknown) => e);
-		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
-		expect(isNotActivatedRefusal(refusal)).toBe(true);
-		expect(printer.commands).toEqual([]); // the printer did not take it
+	/** Send `frames` to one fake connection, in order; what came back to each, and how. */
+	async function exchange(printer: FakePrinter, frames: Uint8Array<ArrayBuffer>[]) {
+		const reader = new FrameReader();
+		const answers: Array<{ encryption: number; json: Record<string, unknown> }> = [];
+		printer.start(
+			(chunk) => {
+				for (const event of reader.push(chunk)) {
+					if (event.kind !== 'frame') continue;
+					const body = decodeLegacyResponse(event.frame, key);
+					answers.push({ encryption: event.frame.encryption, json: JSON.parse(new TextDecoder().decode(body)) });
+				}
+			},
+			() => {}
+		);
+		const out: Array<'answered' | 'refused' | 'silent'> = [];
+		for (const frame of frames) {
+			const before = answers.length;
+			await printer.send(frame);
+			const answer = answers[before];
+			if (!answer) out.push('silent');
+			else if (answer.json.method === 'event.rpt_err') {
+				// Every refusal, whatever the mode or the reason, is a plaintext -8201.
+				expect(answer).toMatchObject({ encryption: ENCRYPTION.none, json: { params: { code: -8201 } } });
+				out.push('refused');
+			} else out.push('answered');
+		}
+		return out;
+	}
 
-		wire.useLegacy(TEST_BLUETOOTH_MAC);
-		expect(wire.path).toBe('legacy');
-		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
-		await expect(client.getDeviceInfo()).resolves.toMatchObject({ mac: TEST_BLUETOOTH_MAC });
-		expect(printer.bluetoothFrames.map((frame) => [frame.encryption, frame.msgSn, frame.arcMsgSn])).toEqual([
-			[0, 1, 1],
-			[2, 1, 0],
-			[2, 2, 0]
+	it('the fake printer locks each link to the mode of its first frame, as the 1S does', async () => {
+		const activated = () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, activated: true });
+		// Seen live on a 1S added to Mi Home, one fresh link each:
+		expect(await exchange(activated(), [plainStatus, legacyStatus, plainStatus])).toEqual([
+			'answered',
+			'refused',
+			'answered'
 		]);
-		// Legacy requests take the client's own ids again.
-		expect(printer.commands.map((command) => command.id)).toEqual([700, 701]);
-		const key = deriveLegacyKey(TEST_BLUETOOTH_MAC);
-		for (const bytes of printer.frames) expect(() => assertSafeBluetoothFrames(bytes, key)).not.toThrow();
-
-		const result = await client.print(jpeg(3000));
-		expect(result.jobState).toBe('finished');
-		expect(printer.fileFrames.every(({ frame }) => frame.encryption === ENCRYPTION.legacyRc4)).toBe(true);
-		expect(printer.fileFrames[0].payload.length).toBe(BLUETOOTH.legacyFileChunkSize);
+		expect(await exchange(activated(), [wrongKeyStatus, plainStatus, legacyStatus, plainDeviceInfo])).toEqual([
+			'refused',
+			'refused',
+			'answered',
+			'refused'
+		]);
+		// Nothing carries over to the next link.
+		expect(await exchange(activated(), [plainStatus])).toEqual(['answered']);
+		// Not added to Mi Home: plaintext is refused, and it still claims the link.
+		const unactivated = () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
+		expect(await exchange(unactivated(), [plainDeviceInfo, legacyStatus])).toEqual(['refused', 'refused']);
+		expect(await exchange(unactivated(), [legacyStatus, plainStatus])).toEqual(['answered', 'refused']);
 	});
 
-	it('with the address known, reads a refusal the printer sends encrypted (type 2) in reply to plaintext', async () => {
-		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, plaintextRefusal: 'rc4' });
-		const wire = autoBluetoothWire({ mac: TEST_BLUETOOTH_MAC });
-		const client = new PrinterClient(printer, { wire, timing: FAST });
-		const started = Date.now();
-		const refusal = await client.getDeviceInfo().catch((e: unknown) => e);
-		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
-		expect(isNotActivatedRefusal(refusal)).toBe(true);
-		wire.useLegacy(TEST_BLUETOOTH_MAC);
-		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
-	});
-
-	it('without the address, that encrypted refusal is unreadable: only noted, the probe times out', async () => {
-		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, plaintextRefusal: 'rc4' });
-		const log: WireLogEntry[] = [];
-		const client = new PrinterClient(printer, {
-			wire: autoBluetoothWire(),
-			timing: FAST,
-			log: (entry) => log.push(entry)
-		});
-		await expect(client.getDeviceInfo()).rejects.toMatchObject({ code: 'timeout' });
-		expect(log.some((entry) => /unreadable frame.*encryption 2/.test(entry.text))).toBe(true);
-	});
-
-	it('after the switch, a late plaintext -8201 (it can only answer the probe) does not fail a legacy request', async () => {
-		// Silent to the probe, so the switch happens after a timeout; then the refusal turns up.
-		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, plaintextRefusal: 'silent', replyDelayMs: 30 });
-		const wire = autoBluetoothWire({ mac: TEST_BLUETOOTH_MAC });
-		const log: WireLogEntry[] = [];
-		const client = new PrinterClient(printer, { wire, timing: FAST, log: (entry) => log.push(entry) });
-		await expect(client.getDeviceInfo()).rejects.toMatchObject({ code: 'timeout' });
-		wire.useLegacy(TEST_BLUETOOTH_MAC);
-		// It arrives once mixed_status is on the wire, ahead of the reply (anything earlier would be
-		// discarded as stale data before the request anyway).
-		injectAfterNextSend(printer, printer.plainFrame(JSON.stringify(PARSE_ERROR_EVENT)));
-		await expect(client.getStatus()).resolves.toEqual(SAMPLE_STATUS);
-		expect(log.some((entry) => /ignored a plaintext -8201: a late answer to the plaintext probe/.test(entry.text))).toBe(true);
-	});
-
-	it('a refusal in a type-2 frame still fails a legacy request, and a plain legacy wire drops nothing', async () => {
-		const legacyRefusal = async (wire: ReturnType<typeof legacyWireFormat>, inject: (p: FakePrinter) => Uint8Array) => {
-			const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, replyDelayMs: 30 });
-			const client = new PrinterClient(printer, { wire, timing: FAST });
-			injectAfterNextSend(printer, inject(printer));
-			return client.getStatus().catch((e: unknown) => e);
+	/** The fallback this app used to have: legacy on the link the plaintext probe used. */
+	function sameLinkSwitch(): WireFormat & { toLegacy(): void } {
+		let current = plainWireFormat();
+		return {
+			link: 'bluetooth',
+			errorEvents: true,
+			get job() {
+				return current.job;
+			},
+			get commandLabel() {
+				return current.commandLabel;
+			},
+			get nextId() {
+				return current.nextId;
+			},
+			command: (method, params, id) => current.command(method, params, id),
+			receive: (chunk) => current.receive(chunk),
+			imageWrites: (jobId, jpeg) => current.imageWrites(jobId, jpeg),
+			toLegacy: () => (current = legacyWireFormat(TEST_BLUETOOTH_MAC))
 		};
-		const refusal = JSON.stringify(PARSE_ERROR_EVENT);
-		const switched = autoBluetoothWire({ mac: TEST_BLUETOOTH_MAC });
-		switched.useLegacy(TEST_BLUETOOTH_MAC);
-		expect(isNotActivatedRefusal(await legacyRefusal(switched, (p) => p.bluetoothFrame(refusal)))).toBe(true);
-		const plain = legacyWireFormat(TEST_BLUETOOTH_MAC);
-		expect(isNotActivatedRefusal(await legacyRefusal(plain, (p) => p.plainFrame(refusal)))).toBe(true);
+	}
+
+	for (const silentToPlaintext of [false, true]) {
+		const how = silentToPlaintext ? 'a silent probe' : 'a -8201 to the probe';
+
+		it(`after ${how}, legacy on the same link is refused; a fresh link in legacy works`, async () => {
+			const options = { bluetoothMac: TEST_BLUETOOTH_MAC, silentToPlaintext };
+			const wire = sameLinkSwitch();
+			const sameLink = new PrinterClient(new FakePrinter(options), { wire, timing: FAST });
+			const probe = await sameLink.getDeviceInfo().catch((e: unknown) => e);
+			expect(isPrinterError(probe, silentToPlaintext ? 'timeout' : 'rpc')).toBe(true);
+			wire.toLegacy();
+			const refused = await sameLink.getStatus().catch((e: unknown) => e);
+			expect(isNotActivatedRefusal(refused)).toBe(true);
+
+			const fresh = new PrinterClient(new FakePrinter(options), { wire: legacyWireFormat(TEST_BLUETOOTH_MAC), timing: FAST });
+			await expect(fresh.getStatus()).resolves.toEqual(SAMPLE_STATUS);
+			await expect(fresh.print(jpeg(3000))).resolves.toMatchObject({ jobState: 'finished' });
+		});
+	}
+
+	it('an unactivated printer refuses the plaintext probe at once, readably', async () => {
+		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC });
+		const client = new PrinterClient(printer, { wire: plainWireFormat(), timing: FAST });
+		const started = Date.now();
+		expect(isNotActivatedRefusal(await client.getDeviceInfo().catch((e: unknown) => e))).toBe(true);
+		expect(Date.now() - started).toBeLessThan(FAST.rpcMs);
+		expect(printer.commands).toEqual([]); // the printer did not take it
 	});
 
 	it('tells the -8201 refusal apart from every other failure', () => {
