@@ -141,7 +141,8 @@
 					void printer.connectBluetooth();
 				}}
 			>
-				{#if printer.directBluetooth}
+				{#if printer.directBluetooth && printer.addressNeeded}
+					<!-- Only for a printer not added to Mi Home: the legacy path is keyed from it. -->
 					<label for="bt-address" class="eyebrow">Printer's Bluetooth address</label>
 					<input
 						id="bt-address"

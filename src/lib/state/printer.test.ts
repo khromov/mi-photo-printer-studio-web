@@ -1,12 +1,15 @@
 /**
- * How "Connect over Bluetooth" picks a route: the printer's serial port first where that can
- * work, the local bridge when it does not, and bridge instructions only when the bridge was
- * needed and is not running. Web Serial and the bridge are mocked; behind whichever route
- * "works" sits the fake printer speaking type-2 frames.
+ * How "Connect over Bluetooth" picks a route and a path: the printer's serial port first where
+ * that can work (no address needed), the local bridge when it does not, and bridge
+ * instructions only when the bridge was needed and is not running; then plaintext for a
+ * printer added to Mi Home, legacy for one that was not (with the address, or a request for
+ * it). Web Serial and the bridge are mocked; behind whichever route "works" sits the fake
+ * printer.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrinterError } from '../printer/errors';
-import { FakePrinter, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from '../printer/test-utils';
+import { ENCRYPTION } from '../printer/hannto';
+import { FakePrinter, SAMPLE_STATUS, TEST_BLUETOOTH_MAC, type FakePrinterOptions } from '../printer/test-utils';
 
 const serial = vi.hoisted(() => ({
 	granted: null as unknown,
@@ -26,15 +29,36 @@ vi.mock('../printer/local-bridge', () => ({
 	BridgeSession: { connect: bridge.connect }
 }));
 
-const { Printer } = await import('./printer.svelte');
+const { ADDRESS_NEEDED, Printer } = await import('./printer.svelte');
 
 const PAIRED = { name: 'Xiaomi...Photo Printer 1S-B146', address: TEST_BLUETOOTH_MAC };
+/** Another made-up, locally administered address: a wrong one for the test printer. */
+const OTHER_MAC = '02:11:22:33:44:55';
 
-/** A bridge session whose printer is the fake one. */
-function runningBridge(printers = [PAIRED]) {
+/** The test printer: not added to Mi Home unless `activated`. */
+function fakePrinter(options: FakePrinterOptions = {}) {
+	return new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, ...options });
+}
+
+/**
+ * A bridge session whose printer is the fake one. `plaintext`: the bridge is 0.2.0 or later.
+ * `opened` collects the printers it opened.
+ */
+function runningBridge(
+	printers = [PAIRED],
+	options: { plaintext?: boolean; version?: string; printer?: FakePrinterOptions } = {}
+) {
+	const opened: FakePrinter[] = [];
 	const session = {
+		version: options.version ?? '0.2.0',
+		plaintext: options.plaintext ?? true,
+		opened,
 		list: vi.fn(async () => printers),
-		open: vi.fn(async () => new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC })),
+		open: vi.fn(async () => {
+			const printer = fakePrinter(options.printer);
+			opened.push(printer);
+			return printer;
+		}),
 		close: vi.fn()
 	};
 	bridge.connect.mockResolvedValue(session);
@@ -45,6 +69,11 @@ function bridgeNotRunning() {
 	bridge.connect.mockRejectedValue(new PrinterError('transport', 'not running'));
 }
 
+/** A port the chooser returns; `forget` is a spy. */
+function serialPort() {
+	return { getInfo: () => ({}), forget: vi.fn(async () => {}) };
+}
+
 function printerOn(options: { mac?: boolean; address?: string } = {}) {
 	const printer = new Printer();
 	printer.bluetoothSupported = true;
@@ -53,6 +82,8 @@ function printerOn(options: { mac?: boolean; address?: string } = {}) {
 	printer.bluetoothMac = options.address ?? TEST_BLUETOOTH_MAC;
 	return printer;
 }
+
+const encryptions = (printer: FakePrinter) => printer.bluetoothFrames.map((frame) => frame.encryption);
 
 let current: InstanceType<typeof Printer> | null = null;
 
@@ -71,10 +102,11 @@ afterEach(async () => {
 describe('Connect over Bluetooth', () => {
 	it('uses the serial port directly when it works, and never asks the bridge', async () => {
 		current = printerOn();
-		serial.open.mockResolvedValue(new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC }));
+		serial.open.mockResolvedValue(fakePrinter());
 		await current.connectBluetooth();
 		expect(current.connection).toBe('connected');
 		expect(current.link).toBe('bluetooth');
+		expect(current.bluetoothPath).toBe('legacy');
 		expect(current.status).toEqual(SAMPLE_STATUS);
 		expect(serial.open).toHaveBeenCalledWith(expect.anything(), TEST_BLUETOOTH_MAC);
 		expect(bridge.connect).not.toHaveBeenCalled();
@@ -84,7 +116,7 @@ describe('Connect over Bluetooth', () => {
 	it('reuses a port the browser already allowed, without the chooser', async () => {
 		current = printerOn();
 		serial.granted = { getInfo: () => ({}) };
-		serial.open.mockResolvedValue(new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC }));
+		serial.open.mockResolvedValue(fakePrinter());
 		await current.connectBluetooth();
 		expect(serial.request).not.toHaveBeenCalled();
 		expect(current.connection).toBe('connected');
@@ -106,14 +138,16 @@ describe('Connect over Bluetooth', () => {
 
 	it('falls back to the bridge when the port opens but the printer never answers on it', async () => {
 		current = printerOn();
-		// Wrong channel behind the port: nothing comes back.
-		serial.open.mockResolvedValue(
-			new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, silentMethods: ['mixed_status'] })
-		);
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		// Wrong device behind the port: nothing comes back, not even to the plaintext probe.
+		serial.open.mockResolvedValue(fakePrinter({ activated: true, silentMethods: ['get_prop', 'mixed_status'] }));
 		runningBridge();
 		await current.connectBluetooth();
 		expect(bridge.connect).toHaveBeenCalled();
 		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(port.forget).toHaveBeenCalledTimes(1);
 	}, 15000);
 
 	it('explains the bridge only when the direct route failed and the bridge is not running', async () => {
@@ -167,31 +201,64 @@ describe('Connect over Bluetooth', () => {
 		expect(current.message).toBeNull();
 	});
 
-	it('with no address, goes to the bridge, which knows the address from the pairing', async () => {
+	it('with no address, still tries the serial port: a printer added to Mi Home connects in plaintext', async () => {
 		current = printerOn({ address: '' });
-		runningBridge();
+		const printer = fakePrinter({ activated: true });
+		serial.open.mockResolvedValue(printer);
 		await current.connectBluetooth();
-		expect(serial.request).not.toHaveBeenCalled();
+		expect(serial.open).toHaveBeenCalledWith(expect.anything(), null);
 		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(current.bluetoothPath).toBe('plain');
+		expect(current.status).toEqual(SAMPLE_STATUS);
+		expect(encryptions(printer).every((type) => type === ENCRYPTION.none)).toBe(true);
+		expect(bridge.connect).not.toHaveBeenCalled();
+		// The printer named its own address: a later legacy connection has it.
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+		expect(current.addressNeeded).toBe(false);
+	});
+
+	it('not added to Mi Home and no address known: stops, asks for it, and keeps the port for the next press', async () => {
+		current = printerOn({ address: '' });
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		const first = fakePrinter();
+		serial.open.mockResolvedValue(first);
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toBe(ADDRESS_NEEDED);
+		expect(current.message).toMatch(/Mi Home/);
+		expect(current.bridgeHelp).toBe(false);
+		expect(bridge.connect).not.toHaveBeenCalled();
+		expect(port.forget).not.toHaveBeenCalled();
+		expect(first.closed).toBe(true);
+		// One plaintext probe, nothing else.
+		expect(encryptions(first)).toEqual([ENCRYPTION.none]);
+
+		// The user types the address and presses connect again: the browser already allowed the port.
+		current.bluetoothMac = TEST_BLUETOOTH_MAC.toLowerCase();
+		serial.granted = port;
+		const second = fakePrinter();
+		serial.open.mockResolvedValue(second);
+		await current.connectBluetooth();
+		expect(serial.request).toHaveBeenCalledTimes(1);
+		expect(serial.open).toHaveBeenLastCalledWith(port, TEST_BLUETOOTH_MAC);
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(current.addressNeeded).toBe(false);
+		expect(current.message).toBeNull();
 		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
 	});
 
-	it('with no address and no bridge running, asks for the address and explains the bridge', async () => {
-		current = printerOn({ address: '' });
-		bridgeNotRunning();
-		await current.connectBluetooth();
-		expect(serial.request).not.toHaveBeenCalled();
-		expect(current.connection).toBe('disconnected');
-		expect(current.bridgeHelp).toBe(true);
-		expect(current.message).toMatch(/Bluetooth address to connect directly/);
-	});
-
-	it('on a phone (no bridge possible), asks for the address before trying the serial port', async () => {
+	it('on a phone (no bridge possible), the same: the chooser once, then the address', async () => {
 		current = printerOn({ address: '' });
 		current.bridgeSupported = false;
+		serial.open.mockResolvedValue(fakePrinter());
 		await current.connectBluetooth();
-		expect(current.message).toMatch(/Bluetooth address first/);
-		expect(serial.request).not.toHaveBeenCalled();
+		expect(serial.request).toHaveBeenCalledTimes(1);
+		expect(current.message).toBe(ADDRESS_NEEDED);
+		expect(current.addressNeeded).toBe(true);
 		expect(bridge.connect).not.toHaveBeenCalled();
 	});
 
@@ -235,5 +302,104 @@ describe('Connect over Bluetooth', () => {
 		expect(session.open).toHaveBeenCalledWith(TEST_BLUETOOTH_MAC);
 		expect(current.bluetoothChoices).toBeNull();
 		expect(current.connection).toBe('connected');
+	});
+});
+
+describe('the Bluetooth path', () => {
+	it('uses plaintext on a printer added to Mi Home even with an address remembered, and corrects that address', async () => {
+		current = printerOn({ address: OTHER_MAC });
+		const printer = fakePrinter({ activated: true });
+		serial.open.mockResolvedValue(printer);
+		await current.connectBluetooth();
+		expect(current.bluetoothPath).toBe('plain');
+		expect(encryptions(printer).every((type) => type === ENCRYPTION.none)).toBe(true);
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('switches the same link to legacy when the printer is not added to Mi Home and the address is known', async () => {
+		current = printerOn();
+		const printer = fakePrinter();
+		serial.open.mockResolvedValue(printer);
+		await current.connectBluetooth();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(serial.open).toHaveBeenCalledTimes(1);
+		const [probe, ...rest] = encryptions(printer);
+		expect(probe).toBe(ENCRYPTION.none);
+		expect(rest.length).toBeGreaterThan(0);
+		expect(rest.every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(current.log.some((entry) => /refused plaintext \(-8201\).*Mi Home.*legacy/.test(entry.text))).toBe(true);
+	});
+
+	it('with a wrong address for a printer not added to Mi Home: keeps the port, shows the field, tries the bridge', async () => {
+		current = printerOn({ address: OTHER_MAC });
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		serial.open.mockResolvedValue(fakePrinter());
+		const session = runningBridge();
+		await current.connectBluetooth();
+		// It was the printer: its port stays allowed.
+		expect(port.forget).not.toHaveBeenCalled();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(session.open).toHaveBeenCalledWith(TEST_BLUETOOTH_MAC);
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('with a wrong address on a phone: says to check it and shows the field', async () => {
+		current = printerOn({ address: OTHER_MAC });
+		current.bridgeSupported = false;
+		serial.open.mockResolvedValue(fakePrinter());
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toMatch(/Check the Bluetooth address/);
+		expect(current.message).not.toMatch(/picked the printer in the list/);
+	});
+
+	it('an activated printer that answers the probe and then goes quiet: keeps the port, no address asked', async () => {
+		current = printerOn({ address: '' });
+		current.bridgeSupported = false;
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		serial.open.mockResolvedValue(fakePrinter({ activated: true, silentMethods: ['mixed_status'] }));
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(false);
+		expect(current.message).toMatch(/did not answer over Bluetooth/);
+		expect(current.message).not.toMatch(/picked the printer in the list/);
+		expect(port.forget).not.toHaveBeenCalled();
+	}, 15000);
+
+	it('through a 0.2.0 bridge: plaintext for a printer added to Mi Home', async () => {
+		current = printerOn({ mac: true, address: '' });
+		const session = runningBridge([PAIRED], { printer: { activated: true } });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('plain');
+		expect(encryptions(session.opened[0]).every((type) => type === ENCRYPTION.none)).toBe(true);
+	});
+
+	it('through a 0.2.0 bridge: legacy with the paired address for a printer not added to Mi Home', async () => {
+		current = printerOn({ mac: true, address: '' });
+		const session = runningBridge();
+		await current.connectBluetooth();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(encryptions(session.opened[0])[0]).toBe(ENCRYPTION.none);
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('through an older bridge (0.1.x, whose floor refuses plaintext): legacy only, not one plaintext frame', async () => {
+		current = printerOn({ mac: true, address: '' });
+		const session = runningBridge([PAIRED], { plaintext: false, version: '0.1.2', printer: { activated: true } });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('legacy');
+		const types = encryptions(session.opened[0]);
+		expect(types.length).toBeGreaterThan(0);
+		expect(types.every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(current.log.some((entry) => /bridge 0\.1\.2.*only the legacy path/.test(entry.text))).toBe(true);
 	});
 });

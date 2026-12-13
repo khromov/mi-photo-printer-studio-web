@@ -2,12 +2,18 @@
  * Reactive view of the printer connection for the UI. All protocol work is delegated to
  * `PrinterClient`; this file only owns connection lifecycle and what the panels display.
  *
- * Two links: USB (WebUSB) and Bluetooth on the legacy MAC-keyed path, reached either through
- * the Pocket Print bridge on this computer (the address comes from the pairing) or, where the
- * browser can open the port, directly through Web Serial (the address is typed in). The same
- * client and allowlist serve all of them.
+ * Two links: USB (WebUSB) and Bluetooth, reached either through the Pocket Print bridge on this
+ * computer (the address comes from the pairing) or, where the browser can open the port,
+ * directly through Web Serial. Over Bluetooth a printer added to the Mi Home app takes
+ * plaintext and needs no address; one that was not needs the legacy, address-keyed path (see
+ * `connectBluetooth`). The same client and allowlist serve all of them.
  */
-import { legacyWireFormat } from '../printer/bluetooth';
+import {
+	autoBluetoothWire,
+	isNotActivatedRefusal,
+	legacyWireFormat,
+	type BluetoothPath
+} from '../printer/bluetooth';
 import type { PairedPrinter } from '../printer/bridge-protocol';
 import { TIMING } from '../printer/config';
 import { PrinterError, isPrinterError } from '../printer/errors';
@@ -38,7 +44,8 @@ export type Link = WireFormat['link'];
 
 /**
  * Where the Bluetooth address is remembered, in this browser only, after a successful
- * connection. Only the address: the legacy key is recomputed from it every time.
+ * connection (from the pairing, from the printer's own device_info, or as typed). Only the
+ * address: the legacy key is recomputed from it every time.
  */
 const MAC_STORAGE_KEY = 'pocket-print.bluetooth-address';
 
@@ -78,9 +85,29 @@ export interface JobView {
 	totalBytes?: number;
 }
 
+/**
+ * Thrown by the plaintext probe when the printer refused it (not added to Mi Home) and no
+ * address is known for the legacy path. Not a failure of the port: the printer answered on it.
+ */
+class AddressNeeded extends Error {}
+
+/** Shown when the address is needed. The field appears with it. */
+export const ADDRESS_NEEDED =
+	"This printer hasn't been added to the Mi Home app, so Bluetooth needs its address. Enter it below (it's in your Bluetooth settings) and connect again. Adding the printer in Mi Home skips this step.";
+
 const IDLE: JobView = { phase: 'idle', startedAt: 0, phaseSince: 0 };
 const ACTIVE: readonly JobPhase[] = ['preparing', 'checking', 'sending', 'printing'];
 const LOG_LIMIT = 200;
+
+const PATH_NAME: Record<BluetoothPath, string> = { plain: 'plaintext', legacy: 'legacy path' };
+
+/** What the plaintext probe found out about the device behind a link. */
+interface ProbeOutcome {
+	/** It answered (a reply or -8201): it is the printer. */
+	printer: boolean;
+	/** It refused plaintext: not added to Mi Home, so the legacy path and its address. */
+	refused: boolean;
+}
 
 function describe(error: unknown): string {
 	if (error instanceof PrinterError) return error.message;
@@ -130,7 +157,7 @@ function fromProgress(progress: PrintProgress): Partial<JobView> {
 export class Printer {
 	/** WebUSB is available. */
 	usbSupported = $state(true);
-	/** Web Serial is available: the direct Bluetooth route (needs the address). */
+	/** Web Serial is available: the direct Bluetooth route. */
 	bluetoothSupported = $state(false);
 	/** WebSockets are available: the Bluetooth route through the local bridge. */
 	bridgeSupported = $state(true);
@@ -139,7 +166,7 @@ export class Printer {
 	readonly supported = $derived(this.usbSupported || this.bridgeSupported || this.bluetoothSupported);
 	/** macOS: Web Serial cannot reach the print channel there, so Bluetooth goes via the bridge. */
 	isMac = $state(false);
-	/** Try the printer's serial port directly before the bridge (needs the address). */
+	/** Try the printer's serial port directly before the bridge. */
 	readonly directBluetooth = $derived(this.bluetoothSupported && !this.isMac);
 	/** The bridge was needed and is not running: show how to start it. */
 	bridgeHelp = $state(false);
@@ -151,11 +178,19 @@ export class Printer {
 	link = $state<Link | null>(null);
 	/** For Bluetooth: straight through the browser's serial port, or via the local bridge. */
 	bluetoothRoute = $state<'direct' | 'bridge' | null>(null);
+	/** For Bluetooth: plaintext (the printer is added to Mi Home) or the legacy, address-keyed path. */
+	bluetoothPath = $state<BluetoothPath | null>(null);
 	/**
-	 * The printer's Bluetooth address, as typed (the field binds to it). Remembered after a
-	 * successful Bluetooth connection; filled in from USB `device_info` when still empty.
+	 * The printer's Bluetooth address (the field binds to it). Not needed for a printer added to
+	 * Mi Home. Remembered after a successful Bluetooth connection; filled in from USB
+	 * `device_info` when still empty.
 	 */
 	bluetoothMac = $state('');
+	/**
+	 * The direct route found a printer that is not added to Mi Home: its address is needed (or
+	 * the one given did not work). Shows the address field.
+	 */
+	addressNeeded = $state(false);
 	info = $state.raw<DeviceInfo | null>(null);
 	status = $state.raw<MixedStatus | null>(null);
 	/** Parsed values for the settings panel, keyed by registry id. */
@@ -257,11 +292,18 @@ export class Printer {
 	/**
 	 * Connect over Bluetooth. Where the browser has Web Serial and it can work (not macOS: there
 	 * its service lookup lands on the printer's Apple accessory channel), first try the
-	 * printer's serial port directly, with the address in `bluetoothMac`. If there is no
-	 * address, the chooser is closed without a port, the port does not open, or the printer
-	 * does not answer through it, fall back to the Pocket Print bridge on this computer, which
-	 * finds the printer from its pairing. `bridgeHelp` asks the user to start the bridge only
-	 * when it was needed and is not running.
+	 * printer's serial port directly; no address is needed for that. If the chooser is closed
+	 * without a port, the port does not open, or the printer does not answer through it, fall
+	 * back to the Pocket Print bridge on this computer, which finds the printer from its
+	 * pairing. `bridgeHelp` asks the user to start the bridge only when it was needed and is not
+	 * running.
+	 *
+	 * Once a link is open, the path is detected (`#attachBluetooth`): `device_info` in plaintext
+	 * first. A printer added to the Mi Home app answers it, and the connection stays plaintext.
+	 * One that was not answers `event.rpt_err` -8201; the same link then carries on in legacy if
+	 * the address is known (the bridge's pairing, remembered, from USB, or typed). If it is not,
+	 * the connection stops and asks for it (`addressNeeded`); the next press reuses the port
+	 * without the chooser.
 	 *
 	 * Must be called from a click: the direct route may show the browser's port chooser.
 	 */
@@ -273,19 +315,8 @@ export class Printer {
 
 		let directFailure: string | null = null;
 		if (this.directBluetooth) {
+			// Only the legacy path needs it, and only for a printer not added to Mi Home.
 			const mac = normalizeMac(this.bluetoothMac);
-			if (!mac) {
-				// No address to check the port's frames with. The bridge knows it from the pairing.
-				if (this.bridgeSupported) {
-					await this.#connectThroughBridge(
-						"Enter the printer's Bluetooth address to connect directly, or start the Pocket Print bridge."
-					);
-					return;
-				}
-				this.message =
-					"Enter the printer's Bluetooth address first: six pairs of hex digits, like 12:34:56:78:9A:BC.";
-				return;
-			}
 			let port: SerialPortLike;
 			try {
 				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());
@@ -304,21 +335,42 @@ export class Printer {
 
 			this.connection = 'connecting';
 			this.link = 'bluetooth';
+			/** What the probe found out on this port, should the connection fail after it. */
+			const seen: ProbeOutcome = { printer: false, refused: false };
 			try {
 				const transport = await WebSerialTransport.open(port, mac);
-				await this.#attach(transport, legacyWireFormat(mac));
+				const path = await this.#attachBluetooth(transport, mac, true, seen);
 				this.bluetoothRoute = 'direct';
-				this.#record({ at: Date.now(), dir: 'note', text: 'connected over Bluetooth directly (Web Serial)' });
-				this.bluetoothMac = mac;
-				saveMac(mac);
+				this.#record({
+					at: Date.now(),
+					dir: 'note',
+					text: `connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]})`
+				});
+				// Legacy: the address worked. Plaintext: the printer named its own address in
+				// device_info, so a later legacy connection has it too.
+				const known = path === 'legacy' ? mac : normalizeMac(String(this.info?.mac ?? ''));
+				if (known) {
+					this.bluetoothMac = known;
+					saveMac(known);
+				}
 				return;
 			} catch (error) {
-				// The browser cannot tell us which device a port belongs to, so the port may be
-				// the wrong one (another paired device). Forget it: the next try shows the list.
-				void port.forget?.().catch(() => {});
+				if (error instanceof AddressNeeded) {
+					this.connection = 'disconnected';
+					this.link = null;
+					this.addressNeeded = true;
+					this.message = ADDRESS_NEEDED;
+					return;
+				}
+				// Not added to Mi Home, and the address did not work: show it, to be corrected.
+				if (seen.refused) this.addressNeeded = true;
+				// The browser cannot tell us which device a port belongs to, so the port may be the
+				// wrong one (another paired device). Forget it, so the next try shows the list,
+				// unless the printer has answered on it.
+				if (!seen.printer) void port.forget?.().catch(() => {});
 				directFailure =
-					`${describeConnectFailure(error, 'bluetooth')} ` +
-					'Check that you picked the printer in the list (its Bluetooth name).';
+					`${describeConnectFailure(error, 'bluetooth')}` +
+					(seen.printer ? '' : ' Check that you picked the printer in the list (its Bluetooth name).');
 				this.#record({
 					at: Date.now(),
 					dir: 'note',
@@ -405,12 +457,15 @@ export class Printer {
 
 	async #openThroughBridge(session: BridgeSession, printer: PairedPrinter): Promise<void> {
 		const transport = await session.open(printer.address);
-		await this.#attach(transport, legacyWireFormat(printer.address));
+		// A bridge before 0.2.0 ends the session on a plaintext frame: legacy only, through it.
+		const path = await this.#attachBluetooth(transport, printer.address, session.plaintext);
 		this.bluetoothRoute = 'bridge';
 		this.#record({
 			at: Date.now(),
 			dir: 'note',
-			text: `connected over Bluetooth through the bridge ${session.version}`
+			text:
+				`connected over Bluetooth through the bridge ${session.version} (${PATH_NAME[path]}` +
+				`${session.plaintext ? '' : '; this bridge version takes only the legacy path'})`
 		});
 		// From the pairing, so it is right: the direct route can use it next time.
 		this.bluetoothMac = printer.address;
@@ -528,8 +583,60 @@ export class Printer {
 		}
 	}
 
-	/** Talk to the printer through `transport`; USB unless `wire` says otherwise. */
-	async #attach(transport: Transport, wire?: WireFormat): Promise<void> {
+	/**
+	 * Talk to the printer over the Bluetooth `transport` and return the path it took. With
+	 * `plaintext`, detect it (see `connectBluetooth`): `device_info` in plaintext first; a
+	 * reply keeps the connection plaintext, -8201 switches it to legacy with `mac`, or throws
+	 * AddressNeeded without one. `seen` records what the probe found, for the caller to act on
+	 * if the connection fails later. Without `plaintext` (an old bridge), legacy from the start;
+	 * `mac` is then required.
+	 */
+	async #attachBluetooth(
+		transport: Transport,
+		mac: string | null,
+		plaintext: boolean,
+		seen: ProbeOutcome = { printer: false, refused: false }
+	): Promise<BluetoothPath> {
+		if (!plaintext) {
+			if (!mac) throw new AddressNeeded();
+			await this.#attach(transport, legacyWireFormat(mac));
+			this.bluetoothPath = 'legacy';
+			return 'legacy';
+		}
+		const wire = autoBluetoothWire();
+		await this.#attach(transport, wire, async (client) => {
+			try {
+				const info = await client.getDeviceInfo();
+				seen.printer = true;
+				return info;
+			} catch (error) {
+				if (!isNotActivatedRefusal(error)) throw error;
+				seen.printer = true;
+				seen.refused = true;
+				const next = mac ? 'carrying on with the legacy path' : 'its Bluetooth address is needed';
+				this.#record({
+					at: Date.now(),
+					dir: 'note',
+					text: `the printer refused plaintext (-8201): it is not added to the Mi Home app; ${next}`
+				});
+				if (!mac) throw new AddressNeeded();
+				wire.useLegacy(mac);
+				return null;
+			}
+		});
+		this.bluetoothPath = wire.path;
+		return wire.path;
+	}
+
+	/**
+	 * Talk to the printer through `transport`; USB unless `wire` says otherwise. For Bluetooth,
+	 * `probe` runs first and may already bring `device_info`.
+	 */
+	async #attach(
+		transport: Transport,
+		wire?: WireFormat,
+		probe?: (client: PrinterClient) => Promise<DeviceInfo | null>
+	): Promise<void> {
 		const client = new PrinterClient(transport, { wire, log: (entry) => this.#record(entry) });
 		const link = client.link;
 		client.onClose = (error) => {
@@ -548,10 +655,11 @@ export class Printer {
 				info = await client.getDeviceInfo();
 				status = await client.getStatus();
 			} else {
-				// mixed_status is the command verified on the Bluetooth path; ask it first, and
-				// read the rest without failing the connection over it.
+				// The probe first, if any. Then mixed_status, verified on both paths, and
+				// device_info if the probe did not bring it, without failing the connection over it.
+				info = (await probe?.(client)) ?? null;
 				status = await client.getStatus();
-				info = await client.getDeviceInfo().catch((error: unknown) => {
+				info ??= await client.getDeviceInfo().catch((error: unknown) => {
 					if (client.closed) throw error;
 					return null;
 				});
@@ -570,6 +678,7 @@ export class Printer {
 		this.#client = client;
 		this.connection = 'connected';
 		this.bridgeHelp = false;
+		this.addressNeeded = false;
 		// Connected some other way (USB plugged in, say) while a Bluetooth pick was open.
 		this.cancelBluetoothChoice();
 		if (link === 'usb' && !this.bluetoothMac) {
@@ -585,6 +694,7 @@ export class Printer {
 		this.#device = null;
 		this.link = null;
 		this.bluetoothRoute = null;
+		this.bluetoothPath = null;
 		this.connection = 'disconnected';
 		this.info = null;
 		this.status = null;
