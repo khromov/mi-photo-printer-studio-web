@@ -74,6 +74,9 @@ function serialPort() {
 	return { getInfo: () => ({}), forget: vi.fn(async () => {}) };
 }
 
+/** Short request timeouts, so the silent printers below fail fast. */
+const FAST = { rpcMs: 300 };
+
 /** Where the app remembers the address (printer.svelte.ts). */
 const MAC_STORAGE_KEY = 'pocket-print.bluetooth-address';
 
@@ -89,7 +92,7 @@ function rememberedStorage(initial: Record<string, string> = {}) {
 }
 
 function printerOn(options: { mac?: boolean; address?: string } = {}) {
-	const printer = new Printer();
+	const printer = new Printer({ timing: FAST });
 	printer.bluetoothSupported = true;
 	printer.bridgeSupported = true;
 	printer.isMac = options.mac ?? false;
@@ -163,7 +166,7 @@ describe('Connect over Bluetooth', () => {
 		expect(current.connection).toBe('connected');
 		expect(current.bluetoothRoute).toBe('bridge');
 		expect(port.forget).toHaveBeenCalledTimes(1);
-	}, 15000);
+	});
 
 	it('explains the bridge only when the direct route failed and the bridge is not running', async () => {
 		current = printerOn();
@@ -408,7 +411,7 @@ describe('the Bluetooth path', () => {
 		expect(current.message).toMatch(/did not answer over Bluetooth/);
 		expect(current.message).not.toMatch(/picked the printer in the list/);
 		expect(port.forget).not.toHaveBeenCalled();
-	}, 15000);
+	});
 
 	it('through a 0.2.0 bridge: plaintext for a printer added to Mi Home', async () => {
 		current = printerOn({ mac: true, address: '' });
@@ -439,5 +442,80 @@ describe('the Bluetooth path', () => {
 		expect(types.length).toBeGreaterThan(0);
 		expect(types.every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
 		expect(current.log.some((entry) => /bridge 0\.1\.2.*only the legacy path/.test(entry.text))).toBe(true);
+	});
+});
+
+describe('a printer not added to Mi Home that answers plaintext some other way', () => {
+	// Only the readable -8201 has been seen live. These cover the other ways such a printer
+	// might answer the probe, now that one can no longer be tried.
+	for (const refusal of ['rc4', 'silent'] as const) {
+		const answer = refusal === 'rc4' ? 'an encrypted -8201' : 'silence';
+
+		it(`direct route, address known: ${answer} still leads to legacy on the same link`, async () => {
+			current = printerOn();
+			const printer = fakePrinter({ plaintextRefusal: refusal });
+			serial.open.mockResolvedValue(printer);
+			await current.connectBluetooth();
+			expect(current.connection).toBe('connected');
+			expect(current.bluetoothRoute).toBe('direct');
+			expect(current.bluetoothPath).toBe('legacy');
+			expect(serial.open).toHaveBeenCalledTimes(1);
+			const [probe, ...rest] = encryptions(printer);
+			expect(probe).toBe(ENCRYPTION.none);
+			expect(rest.length).toBeGreaterThan(0);
+			expect(rest.every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+			const note = refusal === 'rc4' ? /refused plaintext \(-8201\)/ : /plaintext probe did not work.*No reply/;
+			expect(current.log.some((entry) => note.test(entry.text) && /legacy path/.test(entry.text))).toBe(true);
+		});
+
+		it(`bridge route (the address comes from the pairing): ${answer} still leads to legacy`, async () => {
+			current = printerOn({ mac: true, address: '' });
+			const session = runningBridge([PAIRED], { printer: { plaintextRefusal: refusal } });
+			await current.connectBluetooth();
+			expect(current.connection).toBe('connected');
+			expect(current.bluetoothPath).toBe('legacy');
+			expect(session.open).toHaveBeenCalledTimes(1);
+			expect(encryptions(session.opened[0]).slice(1).every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+		});
+
+		it(`direct route, no address: ${answer} is a port that did not work, as before`, async () => {
+			current = printerOn({ address: '' });
+			current.bridgeSupported = false;
+			const port = serialPort();
+			serial.request.mockResolvedValue(port);
+			serial.open.mockResolvedValue(fakePrinter({ plaintextRefusal: refusal }));
+			await current.connectBluetooth();
+			expect(current.connection).toBe('disconnected');
+			expect(current.addressNeeded).toBe(false);
+			expect(current.message).toMatch(/did not answer over Bluetooth.*picked the printer in the list/);
+			expect(port.forget).toHaveBeenCalledTimes(1);
+		});
+
+		it(`direct route, no address, bridge running: ${answer} falls back to the bridge, as before`, async () => {
+			current = printerOn({ address: '' });
+			serial.open.mockResolvedValue(fakePrinter({ plaintextRefusal: refusal }));
+			const session = runningBridge([PAIRED], { printer: { plaintextRefusal: refusal } });
+			await current.connectBluetooth();
+			expect(current.connection).toBe('connected');
+			expect(current.bluetoothRoute).toBe('bridge');
+			expect(current.bluetoothPath).toBe('legacy');
+			expect(session.open).toHaveBeenCalledWith(TEST_BLUETOOTH_MAC);
+		});
+	}
+
+	it('a link that closes during the probe fails the connection, even with the address known', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		const printer = fakePrinter({ plaintextRefusal: 'silent' });
+		const send = printer.send.bind(printer);
+		printer.send = async (data) => {
+			await send(data);
+			printer.unplug();
+		};
+		serial.open.mockResolvedValue(printer);
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(encryptions(printer)).toEqual([ENCRYPTION.none]);
+		expect(current.log.some((entry) => /legacy path/.test(entry.text))).toBe(false);
 	});
 });

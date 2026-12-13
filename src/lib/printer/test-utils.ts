@@ -9,7 +9,8 @@
  * it decrypts legacy type-2 frames and answers in type-2 frames, collects file frames, and,
  * like the firmware, answers a command it cannot decrypt or parse with `event.rpt_err` -8201.
  * Plaintext (type-0) frames depend on `activated`: a printer added to the Mi Home app answers
- * them in plaintext; one that was not (the default) answers every one with -8201.
+ * them in plaintext; one that was not (the default) answers every one with -8201, readable
+ * unless `plaintextRefusal` says otherwise.
  *
  * Deliberately not guarded by guard.ts: tests use it to prove that the protocol layer alone
  * never writes a forbidden frame.
@@ -112,6 +113,12 @@ export interface FakePrinterOptions {
 	 * frames and answers them in plaintext. Default false: -8201 to every plaintext frame.
 	 */
 	activated?: boolean;
+	/**
+	 * Bluetooth, not activated: how plaintext frames are refused. 'plain' (default): a readable
+	 * type-0 -8201. 'rc4': the same -8201 in a type-2 frame under the printer's key, which only
+	 * a client that knows the address can read. 'silent': no answer at all.
+	 */
+	plaintextRefusal?: 'plain' | 'rc4' | 'silent';
 	/** Bluetooth: end every plaintext reply body with a NUL, as a C sender might. */
 	nulTerminatedReplies?: boolean;
 	/** Bluetooth: methods answered with `event.rpt_err` (no id) instead of a reply. */
@@ -307,7 +314,11 @@ export class FakePrinter implements Transport {
 			const plaintext = frame.encryption === ENCRYPTION.none;
 			if (!(frame.encryption === ENCRYPTION.legacyRc4 || (plaintext && this.#options.activated))) {
 				// Plaintext on a printer not added to Mi Home, or the DH/AES types: -8201, sent the
-				// way the command came (so plaintext: readable without the address).
+				// way the command came (so plaintext: readable without the address), unless
+				// plaintextRefusal says to encrypt it or to stay silent.
+				const refusal = plaintext ? (this.#options.plaintextRefusal ?? 'plain') : 'plain';
+				if (refusal === 'silent') continue;
+				if (refusal === 'rc4') this.#replyPath = { encryption: ENCRYPTION.legacyRc4, msgSn: 0 };
 				this.#reply(PARSE_ERROR_EVENT);
 				continue;
 			}
