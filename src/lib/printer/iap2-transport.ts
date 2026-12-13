@@ -144,6 +144,10 @@ export class Iap2Transport implements Transport {
 	/** External Accessory data that came before `start`. */
 	#early: Uint8Array[] = [];
 	#closing = false;
+	/** The one close (session stop, then release) every caller of `close` waits for. */
+	#closed: Promise<void> | null = null;
+	/** The one release of the port, whoever starts it. */
+	#released: Promise<void> | null = null;
 	#ended = false;
 	#endError: Error | undefined;
 	/** Frames go one after another, whoever calls `send`. */
@@ -185,15 +189,16 @@ export class Iap2Transport implements Transport {
 		await openPort(port, log, options.onStep);
 		if (!port.readable || !port.writable) {
 			await port.close().catch(() => {});
-			throw new Iap2Error('open', 'transport', 'The Bluetooth serial port opened without streams. Nothing was sent.');
+			// It did open (and is closed again): on a Mac that spends it like any other open.
+			throw new Iap2Error('open', 'transport', 'The Bluetooth serial port opened without streams. Nothing was sent.', undefined, true);
 		}
 		options.onStep?.('linking');
 		const transport = new Iap2Transport(port, timing, log);
 		try {
 			await transport.#setUp();
 		} catch (error) {
-			await transport.#shutdown();
 			transport.#ended = true;
+			await transport.#shutdown();
 			if (error instanceof Iap2Error) throw error;
 			throw new Iap2Error('setup', 'transport', `Setting up the accessory link failed: ${describeError(error)}`, error);
 		}
@@ -218,10 +223,13 @@ export class Iap2Transport implements Transport {
 	 * paced as above. Resolves once the last one is acknowledged.
 	 */
 	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
-		// The Bluetooth floor, before anything is wrapped. No address: plaintext frames only.
-		assertSafeBluetoothFrames(data, null);
+		// A copy, so what was checked is what goes out even if the caller reuses its buffer while
+		// the frames wait their turn. Then the Bluetooth floor, before anything is wrapped. No
+		// address: plaintext frames only.
+		const bytes = data.slice();
+		assertSafeBluetoothFrames(bytes, null);
 		this.#assertOpen();
-		const frames = parseFrames(data);
+		const frames = parseFrames(bytes);
 		const run = this.#queue.then(async () => {
 			for (const frame of frames) await this.#sendFrame(frame);
 		});
@@ -230,16 +238,22 @@ export class Iap2Transport implements Transport {
 	}
 
 	/**
-	 * Stop the External Accessory session (if the link still works, waiting at most `closeMs`)
-	 * and close the port. On a Mac, Chrome cannot open it again until it is restarted.
+	 * Stop the External Accessory session (if the transport has not ended and the link still
+	 * works, waiting at most `closeMs`) and close the port. Every call waits for the same close,
+	 * port included. On a Mac, Chrome cannot open the port again until it is restarted.
 	 */
-	async close(): Promise<void> {
-		if (this.#closing) return;
+	close(): Promise<void> {
+		this.#closed ??= this.#close();
+		return this.#closed;
+	}
+
+	async #close(): Promise<void> {
+		const stopSession = this.#eaOpen && this.#control !== null && !this.#ended && !this.#link.failure;
 		this.#closing = true;
+		this.#eaOpen = false;
 		try {
-			if (this.#eaOpen && this.#control && !this.#link.failure) {
-				this.#eaOpen = false;
-				await Promise.race([this.#control.stopSession(IAP2.eaSessionId).catch(() => {}), sleep(this.#timing.closeMs)]);
+			if (stopSession) {
+				await Promise.race([(this.#control as Iap2Control).stopSession(IAP2.eaSessionId).catch(() => {}), sleep(this.#timing.closeMs)]);
 			}
 		} finally {
 			await this.#shutdown();
@@ -401,8 +415,13 @@ export class Iap2Transport implements Transport {
 
 	/* ------------------------------------------------------------ closing */
 
-	/** Stop the link, release the streams and close the port. */
-	async #shutdown(): Promise<void> {
+	/** Stop the link, release the streams and close the port; once, whoever asks. */
+	#shutdown(): Promise<void> {
+		this.#released ??= this.#release();
+		return this.#released;
+	}
+
+	async #release(): Promise<void> {
 		this.#closing = true;
 		this.#link.close();
 		this.port.removeEventListener('disconnect', this.#onDisconnect);

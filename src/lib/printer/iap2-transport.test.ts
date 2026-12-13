@@ -102,6 +102,14 @@ describe('opening the iAP2 route', () => {
 		expect(calls.closes).toBe(1);
 	});
 
+	it('a port that opens without streams: stage "open", but marked as opened (closed again)', async () => {
+		const { calls, error } = await openError({ noStreams: true });
+		expect(error).toMatchObject({ stage: 'open', portOpened: true });
+		expect(calls.closes).toBe(1);
+		const failed = await openError({ failOpens: 2 });
+		expect(failed.error).toMatchObject({ stage: 'open', portOpened: false });
+	});
+
 	it('the printer identifies without com.hannto.mint: stage "setup", port closed', async () => {
 		const { calls, error } = await openError({ accessory: { protocols: [{ id: 2, name: 'com.example.other' }] } });
 		expect(error).toMatchObject({ stage: 'setup' });
@@ -246,6 +254,25 @@ describe('printing over iAP2', () => {
 });
 
 describe('the floor on the iAP2 route', () => {
+	it('sends what it checked, even if the caller changes its buffer while the frame waits', async () => {
+		const { accessory, transport } = await open({}, { frameGapMs: 30 });
+		transport.start(
+			() => {},
+			() => {}
+		);
+		const first = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1);
+		const second = buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":2}', 2);
+		const original = second.slice();
+		const sending = Promise.all([transport.send(first), transport.send(second)]);
+		// The second frame waits behind the first: overwrite the caller's buffer meanwhile.
+		second.set(new TextEncoder().encode('"method":"factory_reset"'), 21);
+		await sending;
+		expect(accessory.frames.map(({ frame }) => frame.raw)).toEqual([first, original]);
+		expect(accessory.violations).toEqual([]);
+		expect(accessory.printer.commands.map((command) => command.method)).toEqual(['mixed_status', 'mixed_status']);
+		await transport.close();
+	});
+
 	it('refuses legacy frames and denylisted commands before anything is wrapped', async () => {
 		const { accessory, transport } = await open();
 		const before = accessory.hostPackets.length;
@@ -274,6 +301,36 @@ describe('closing', () => {
 		await expect(transport.send(buildPlainJsonFrame('{"method":"mixed_status","params":{},"id":1}', 1))).rejects.toMatchObject({
 			code: 'closed'
 		});
+		await transport.close();
+		expect(calls.closes).toBe(1);
+	});
+
+	it('every close waits for the same close, port included; the port is closed once', async () => {
+		const { calls, transport } = await open();
+		const first = transport.close();
+		const second = transport.close();
+		await second;
+		expect(calls.closes).toBe(1);
+		await first;
+		expect(calls.closes).toBe(1);
+	});
+
+	it('does not try to stop the session once the transport has ended by itself', async () => {
+		const { accessory, calls, endStream, log, transport } = await open();
+		const errors: (Error | undefined)[] = [];
+		transport.start(
+			() => {},
+			(error) => errors.push(error)
+		);
+		// The incoming stream ends (the link is gone) while writes would still go through.
+		endStream();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(errors).toHaveLength(1);
+		expect(accessory.eaStops).toBe(0);
+		// Seen live when the printer switched off: a stop tried on the dead port failed the link
+		// with a misleading "writing to the Bluetooth port failed".
+		expect(log.filter((line) => /writing to the Bluetooth port failed|accessory link failed/.test(line))).toEqual([]);
+		expect(calls.closes).toBe(1);
 		await transport.close();
 		expect(calls.closes).toBe(1);
 	});

@@ -50,11 +50,17 @@ export type Iap2Stage =
 
 export class Iap2Error extends PrinterError {
 	readonly stage: Iap2Stage;
+	/**
+	 * The port was opened (and closed again): on a Mac, Chrome cannot open it again this run.
+	 * True from the 'detect' stage on, and for a port that opened without streams.
+	 */
+	readonly portOpened: boolean;
 
-	constructor(stage: Iap2Stage, code: 'transport' | 'timeout', message: string, detail?: unknown) {
+	constructor(stage: Iap2Stage, code: 'transport' | 'timeout', message: string, detail?: unknown, portOpened = stage !== 'open') {
 		super(code, message, detail);
 		this.name = 'Iap2Error';
 		this.stage = stage;
+		this.portOpened = portOpened;
 	}
 }
 

@@ -1010,6 +1010,8 @@ export interface FakeAccessoryPortOptions {
 	failOpens?: number;
 	/** Every open takes this long (the failing ones too). */
 	openDelayMs?: number;
+	/** Opens succeed but leave the port without streams. */
+	noStreams?: boolean;
 }
 
 /**
@@ -1037,6 +1039,7 @@ export function fakeAccessoryPort(options: FakeAccessoryPortOptions = {}) {
 				throw new DOMException('Failed to open serial port.', 'NetworkError');
 			}
 			if (port.readable) throw new DOMException('The port is already open.', 'InvalidStateError');
+			if (options.noStreams) return;
 			const accessory = new FakeAccessory(options.accessory);
 			accessories.push(accessory);
 			current = accessory;
@@ -1079,5 +1082,11 @@ export function fakeAccessoryPort(options: FakeAccessoryPortOptions = {}) {
 		current?.close();
 	};
 
-	return { port, accessories, calls, drop };
+	/** Only the incoming stream ends; writes would still reach the accessory. */
+	const endStream = () => {
+		port.readable = null;
+		controller?.close();
+	};
+
+	return { port, accessories, calls, drop, endStream };
 }
