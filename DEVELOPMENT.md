@@ -156,14 +156,17 @@ refuses every legacy frame. The DH handshake (channel 255), the AES channels (3 
 every other encryption type, BLE and anything to do with Xiaomi registration are never sent.
 
 On the iAP2 route (Chrome or Edge on a Mac) the transport runs every Hannto frame through the
-same floor before wrapping it, without an address, so only plaintext frames pass. Below that,
-`assertSafeIap2Packet` checks every packet the link writes: the iAP2 detect, a SYN+ACK that
-echoes the printer's own link parameters, bare ACKs, External Accessory data for the app's own
-session, and on the control session exactly one of seven messages with exactly the app's
-parameters (`IAP2_DEVICE_MESSAGES`: RequestAuthenticationCertificate,
-RequestAuthenticationChallengeResponse with 32 bytes, AuthenticationSucceeded,
-StartIdentification, IdentificationAccepted, Start/StopExternalAccessoryProtocolSession).
-Never RST, EAK, SLP, a SYN of its own, or anything before the printer proposed the link.
+same floor before wrapping it (on a copy, so the bytes checked are the bytes sent), without an
+address, so only plaintext frames pass. Below that, `assertSafeIap2Packet` checks every packet
+the link writes: the iAP2 detect, a SYN+ACK that echoes the printer's own link parameters, bare
+ACKs, External Accessory data for the app's own session while it is started, and on the control
+session exactly one of seven messages with exactly the app's parameters
+(`IAP2_DEVICE_MESSAGES`: RequestAuthenticationCertificate, RequestAuthenticationChallengeResponse
+with 32 bytes, AuthenticationSucceeded, StartIdentification, IdentificationAccepted,
+Start/StopExternalAccessoryProtocolSession). The session may be started only once, after
+identification, and only for the protocol id the printer gave `com.hannto.mint`; it may be
+stopped only while started. Never RST, EAK, SLP, a SYN of its own, or anything before the
+printer proposed the link.
 
 ## Bluetooth
 
@@ -295,7 +298,7 @@ through the same `assertSafeBluetoothFrames` floor the app uses, bundled from `g
 protocol between them is in [`bridge-protocol.ts`](src/lib/printer/bridge-protocol.ts), the
 app's side in [`local-bridge.ts`](src/lib/printer/local-bridge.ts). On the published site,
 Chrome asks once before a page may reach `127.0.0.1` (Local Network Access); that prompt only
-appears when the app turns to the bridge (step 2), and the app waits up to 30 s for it to be
+appears when the app turns to the bridge (step 3), and the app waits up to 30 s for it to be
 answered.
 
 **Wire** ([`hannto.ts`](src/lib/printer/hannto.ts), [`bluetooth.ts`](src/lib/printer/bluetooth.ts)):
@@ -368,9 +371,14 @@ layouts from JJTech0130's public iAP2 dissector and handshake notes):
    it (or sends its own after 4 s) and waits up to 4 s for the printer's SYN.
 2. The SYN proposes the link: 4 packets outstanding, 960-byte packets, control session 10,
    External Accessory session 12. The app accepts by echoing those parameters in a SYN+ACK.
-   From then on both sides acknowledge every data packet; the app resends one unacknowledged
-   after 1.5 s (above the printer's own 1 s cumulative-ACK timeout), resends at once what an
-   EAK reports missing, and gives the link up after 6 resends of one packet, or on a RST.
+   From then on both sides acknowledge every data packet, in order (one out of order is dropped
+   and the last in-order one acknowledged, so it comes again). The app resends a packet still
+   unacknowledged 1.5 s after the port took it (above the printer's own 1 s cumulative-ACK
+   timeout); on an EAK it resends at once the packets sent before the latest one listed that
+   are not listed themselves, each at most once per second however many EAKs follow; and it
+   gives the link up after 6 resends of one packet, or on a RST. It never has more packets in
+   flight than the printer allows, and checks every packet of a message against the floor
+   before writing the first.
 3. Authentication: the app asks for the printer's certificate and a challenge response (it has
    a real MFi chip), checks neither, and reports authentication as succeeded. Identification:
    the protocol id of `com.hannto.mint` is taken from the printer's list by name (5 on the
@@ -410,12 +418,16 @@ second; that still prints.
   open for the whole page session, also after printing. A port this page has opened (and
   closed: Disconnect, a lost link, a failed set-up) is not tried again; the next connect goes to
   the bridge, and the panel says that quitting Chrome (⌘Q) and reopening it brings the direct
-  connection back. A reloaded page or another tab in the same Chrome run does not know this: it
-  tries the port, fails after about 20 s, and falls back with the same hint. Right after those
-  failed opens the bridge's open is refused for a few seconds ("The printer refused the
-  Bluetooth channel"), so in that case the app tries the bridge up to three more times, each
-  through a new session. Live, the first bridge open was refused every time and a single retry
-  connected in two runs out of three; with the retries it connected about 28 s after the click.
+  connection back. A reloaded page or another tab in the same Chrome run does not know this:
+  every connect there tries the port, spends about 20 s on the two failing opens, and falls back
+  with the same hint. That is deliberate: a port that does not open may just as well mean the
+  printer is switched off, and nothing tells the two apart. Right after those failed opens the
+  bridge's open is refused for a few seconds ("The printer refused the Bluetooth channel
+  (0xe00002bc)"), so in that case, and for that refusal only, the app tries the bridge up to
+  three more times, each through a new session; any other bridge error (the printer off or busy,
+  a timeout) is reported at once. Live, the first bridge open was refused every time and a
+  single retry connected in two runs out of three; with the retries it connected about 28 s
+  after the click.
 
 **The printer switches itself off** after about 10 minutes without printing (the status poll
 does not keep it awake). That ends a direct connection, and because of the second quirk the
