@@ -156,9 +156,12 @@ refuses every legacy frame. The DH handshake (channel 255), the AES channels (3 
 every other encryption type, BLE and anything to do with Xiaomi registration are never sent.
 
 On the iAP2 route (Chrome or Edge on a Mac) the transport runs every Hannto frame through the
-same floor before wrapping it (on a copy, so the bytes checked are the bytes sent), keyed from
-the address the printer named and limited to legacy frames, so a plaintext frame never passes
-there. Below that, `assertSafeIap2Packet` checks every packet
+same floor before wrapping it (on a copy, so the bytes checked are the bytes sent), limited to
+the link's path: on the legacy path (the usual one) type-2 frames only, the JSON commands
+decrypting under the key of the address in use; on the plaintext path (only when no address is
+known, below) type-0 frames only. File frames are opaque image data on both: their shape is
+checked (channel, encoding, package numbers, split flag, size, `arc_msg_sn`), not their key.
+Below that, `assertSafeIap2Packet` checks every packet
 the link writes: the iAP2 detect, a SYN+ACK that echoes the printer's own link parameters, bare
 ACKs, External Accessory data for the app's own session while it is started, and on the control
 session exactly one of seven messages with exactly the app's parameters
@@ -255,11 +258,13 @@ Other OSes may resolve `0x1101` to the unnamed record (channel 2) and work; nobo
 2. macOS in Chrome or Edge (Chromium, from the client hints): try the printer's Apple accessory
    channel through iAP2 (`#connectAccessory`), on the legacy path from the first frame, keyed
    from the Bluetooth address the printer names in its iAP2 identification: every 1S, added to
-   Mi Home or not, nothing typed. Any failure there goes to the bridge, with the reason in the
-   wire log: the chooser closed, the port not opening, no iAP2 within 8 s (the port is then
-   forgotten: probably not the printer), the link or set-up failing, no usable address in the
-   identification, a request refused (-8201: a wrong key or an unexpected refusal) or not
-   answered. A port this page has opened is not tried again (below).
+   Mi Home or not, nothing typed. (Should the identification name no usable address: the
+   address remembered from an earlier connection, else plaintext; below.) Any failure there
+   goes to the bridge, with the reason in the wire log: the chooser closed, the port not
+   opening, no iAP2 within 8 s (the port is then forgotten: probably not the printer), the link
+   or set-up failing, the first request refused (-8201: a wrong key, or plaintext on a printer
+   not added to Mi Home) or not answered. A port this page has opened is not tried again
+   (below).
 3. Otherwise, or after that failure: the **Pocket Print bridge** on this computer (below). It
    reports the paired printers with their addresses, so nothing needs typing.
 4. Only if the bridge was needed and is not running, the panel explains how to start it.
@@ -346,11 +351,14 @@ answered.
   a wrong address. A legacy reply that does not decrypt to JSON fails the request too (also
   most likely a wrong address).
 
-**The address** is only needed on the legacy path, so only for a printer not added to Mi Home.
-It is taken from the bridge's pairing list, filled in from USB `device_info`, or typed into
-the Printer panel when the app asks for it, and after a successful Bluetooth connection
-remembered in this browser's `localStorage` (the plaintext `device_info` of a printer that was
-added only fills that in when nothing is remembered yet). Only the address: the key is
+**The address** is only needed on the legacy path: on the serial port and through the bridge
+only for a printer not added to Mi Home, on the Mac's iAP2 route for every printer. It is
+taken from the bridge's pairing list, from the printer's own iAP2 identification on the Mac's
+route, filled in from USB `device_info`, or typed into the Printer panel when the app asks for
+it (on the serial route only), and after a successful Bluetooth connection remembered in this
+browser's `localStorage` (the plaintext `device_info` of a printer that was added only fills
+that in when nothing is remembered yet). An address is remembered only once a connection with
+it worked, so a refused one never replaces a proven one. Only the address: the key is
 recomputed from it every time.
 
 **Live check without the browser.** [`scripts/bluetooth-smoke.ts`](scripts/bluetooth-smoke.ts)
@@ -394,8 +402,14 @@ layouts from JJTech0130's public iAP2 dissector and handshake notes):
    the protocol id of `com.hannto.mint` is taken from the printer's list by name (5 on the
    1S), and the printer's Bluetooth address from its Bluetooth transport component (parameter
    17, sub-parameter 3: 6 raw bytes in display order, the first octet first; the same as
-   `mac` in its `device_info`). The address is never logged. Without a usable one (missing,
-   not 6 bytes, all zeros) the route stops here and the bridge takes over. Then
+   `mac` in its `device_info`). Every such component is looked at; one that says it carries
+   iAP2 (sub-parameter 2) is preferred. The address is never logged, and it is read before
+   the identification is accepted. Without a usable one (none, not 6 bytes, all zeros or all
+   ones) the link has no Hannto mode yet, so it is not given up: the legacy path goes with the
+   address remembered from an earlier connection (saved only once one worked), and with none
+   remembered the link goes plaintext from its first frame, which a printer added to Mi Home
+   takes (as this route did at first). The wire log says which was used, never the address.
+   A refusal or silence on either goes to the bridge. Then
    StartExternalAccessoryProtocolSession, session id 1.
 4. Legacy Hannto frames (RC4 keyed from that address) go in that session, each packet's data
    prefixed with the session id, and the replies come back the same way: the same legacy wire
@@ -404,7 +418,9 @@ layouts from JJTech0130's public iAP2 dissector and handshake notes):
    plaintext probe: the printer fixes the link's mode with its first frame, a second link
    would need a browser restart here, and legacy works on every 1S. So every 1S connects
    directly on a Mac, added to Mi Home or not, with nothing to type. A -8201 here means a
-   wrong key or an unexpected refusal; the bridge is tried next.
+   wrong key or an unexpected refusal; the bridge is tried next, and if it is not running the
+   panel says that the bridge connects to every 1S and how to start it (there is no address to
+   check: the user typed none).
 
 **Pacing.** Link-level acknowledgements do not protect the printer: its External Accessory
 path is slower than its iAP2 link. File frames about 95 ms apart (~10.6 KB/s) were
@@ -559,14 +575,17 @@ photos and no device identifiers.
   often the session is restarted, and has the 1S's quirks: two frames in one packet go
   unanswered, a frame too soon after an acknowledgement is ignored, file frames too fast stop
   the acknowledgements) and a mock Web Serial port: the codec against the SYN a real 1S sent,
-  link set-up, authentication, identification by protocol name, the address (and a missing or
-  malformed one), the External Accessory session, packet splitting, the window,
+  link set-up, authentication, identification by protocol name, the address (several
+  components, a malformed one, read before accepting), the External Accessory session, packet
+  splitting, the window,
   acknowledgements and the gap after them, resends, the resend cap, EAK, RST, duplicates, the
   pacing and its back-off, a full legacy print (channel 16, frame numbering, 918-byte frames,
-  one per packet), a printer not added to Mi Home, a wrong address (-8201), the floor (legacy
-  only, under the printer's key), the open retry, closing; and the Mac's route choice
-  (Chromium only), its fallbacks (no iAP2, a port that will not open, no usable address, a
-  refusal, no answer, the chooser closed), the once-per-run handling and the bridge retry.
+  one per packet), a printer not added to Mi Home, a wrong address (-8201), no usable address
+  (a remembered one, else plaintext), the floor (the link's path only; commands under the
+  printer's key, file frames opaque), the open retry, closing; and the Mac's route choice
+  (Chromium only), its fallbacks (no iAP2, a port that will not open, a refusal, no answer, the
+  chooser closed), the once-per-run handling, the bridge retry, and which address is
+  remembered (a refused one never; a working one replaces a stale one).
 - **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume, clean head),
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
   flow over Web Serial on Windows and Linux, the -8201 trigger for the legacy reconnect (on a printer not added to
