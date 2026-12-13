@@ -65,6 +65,10 @@ export interface BluetoothWireOptions {
 	chunkSize?: number;
 	/** File frames per write (default BLUETOOTH.framesPerWrite). */
 	framesPerWrite?: number;
+	/** `print_job` `channel` (default BLUETOOTH.printJobChannel; the iAP2 route sends 16). */
+	printJobChannel?: number;
+	/** Wire-log prefix for a command (default "bt plain" / "bt legacy"). */
+	commandLabel?: string;
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -140,9 +144,9 @@ export function legacyWireFormat(mac: string, options: BluetoothWireOptions = {}
 
 	return {
 		link: 'bluetooth',
-		job: { ...JOB, channel: BLUETOOTH.printJobChannel },
+		job: { ...JOB, channel: options.printJobChannel ?? BLUETOOTH.printJobChannel },
 		errorEvents: true,
-		commandLabel: 'bt legacy',
+		commandLabel: options.commandLabel ?? 'bt legacy',
 		writeTimeoutMs: BLUETOOTH.writeTimeoutMs,
 
 		command(method, params, id) {
@@ -205,9 +209,9 @@ export function plainWireFormat(options: BluetoothWireOptions = {}): WireFormat 
 
 	return {
 		link: 'bluetooth',
-		job: { ...JOB, channel: BLUETOOTH.printJobChannel },
+		job: { ...JOB, channel: options.printJobChannel ?? BLUETOOTH.printJobChannel },
 		errorEvents: true,
-		commandLabel: 'bt plain',
+		commandLabel: options.commandLabel ?? 'bt plain',
 		writeTimeoutMs: BLUETOOTH.writeTimeoutMs,
 
 		nextId() {

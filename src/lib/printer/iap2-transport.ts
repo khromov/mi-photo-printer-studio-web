@@ -1,0 +1,420 @@
+/**
+ * The direct Bluetooth route on macOS: a `Transport` over Web Serial that reaches the 1S
+ * through its Apple accessory channel, plays the iPhone's side of iAP2 there (iap2-link.ts,
+ * iap2-control.ts) and carries the ordinary plaintext Hannto frames in an External Accessory
+ * session (`com.hannto.mint`). The wire on top is `plainWireFormat` (iap2WireFormat below).
+ *
+ * Why a Mac needs this: Chromium opens Bluetooth serial ports by service type, and macOS
+ * resolves the Serial Port Profile to the printer's Apple record, RFCOMM channel 22, never to
+ * its print channel (DEVELOPMENT.md, Bluetooth). Channel 22 speaks iAP2, so the app speaks it.
+ *
+ * What macOS adds, seen live on macOS 27 with Chrome:
+ *
+ *   - The first `open()` can fail after ~10 s ("Failed to open serial port": an IOBluetooth
+ *     SDP callback never fires), but that attempt brings the Bluetooth link up, and an
+ *     immediate second `open()` succeeds in ~0.1 s. So `open` tries once more at once.
+ *   - Chrome can open the port only once per run: after the page closes it, every later open
+ *     fails until Chrome is quit and started again. So the app keeps the port open for the
+ *     whole page session (printer.svelte.ts) and falls back to the bridge afterwards.
+ *
+ * Pacing, which the printer needs (config.ts, IAP2):
+ *
+ *   - every Hannto frame starts a packet of its own and never shares one (two frames in one
+ *     packet: neither is answered); a 1,014-byte file frame takes two packets
+ *   - the next frame goes only once the previous one is acknowledged, plus `frameGapMs`
+ *   - file frames start at least `fileFrameIntervalMs` apart: the printer's External Accessory
+ *     path is slower than its link, which acknowledges frames it then cannot keep up with. A
+ *     file frame acknowledged slowly, or resent, doubles that interval for a while.
+ *   - requests one at a time, which PrinterClient does anyway
+ *
+ * The floor: every frame passes `assertSafeBluetoothFrames` before it is wrapped, without an
+ * address, so plaintext frames only (the iAP2 route never takes the legacy path); every packet
+ * then passes `assertSafeIap2Packet` in the link.
+ */
+import { plainWireFormat } from './bluetooth';
+import { BLUETOOTH, IAP2 } from './config';
+import { PrinterError } from './errors';
+import { assertSafeBluetoothFrames } from './guard';
+import { CHANNEL, parseFrames, type Frame } from './hannto';
+import { eaChunkSize, encodeEaPayload, parseEaPayload } from './iap2';
+import { Iap2Control } from './iap2-control';
+import { Iap2Error, Iap2Link, type MessageResult } from './iap2-link';
+import type { WireFormat } from './protocol';
+import type { Transport } from './transport';
+import type { SerialPortLike } from './webserial';
+
+export type Iap2Timing = { -readonly [K in keyof typeof IAP2.timing]: number };
+
+export type Iap2Step =
+	/** The first open failed; trying once more. */
+	| 'retrying'
+	/** The port is open; setting up iAP2. */
+	| 'linking';
+
+export interface Iap2TransportOptions {
+	/** Override timing and pacing (tests). */
+	timing?: Partial<Iap2Timing>;
+	/** Notes for the wire log. */
+	log?: (text: string) => void;
+	/** Progress through `open`, for the UI. */
+	onStep?: (step: Iap2Step) => void;
+}
+
+/**
+ * The plaintext wire as the iAP2 route needs it: one file frame per write (each is paced on
+ * its own) and `print_job` channel 16, what the official plugin sends on iOS.
+ */
+export function iap2WireFormat(): WireFormat {
+	return plainWireFormat({ framesPerWrite: 1, printJobChannel: IAP2.printJobChannel, commandLabel: 'iap2 plain' });
+}
+
+function describeError(error: unknown): string {
+	if (error instanceof Error) return error.name && error.name !== 'Error' ? `${error.name}: ${error.message}` : error.message;
+	return String(error);
+}
+
+function seconds(ms: number): string {
+	return `${Math.round(ms / 100) / 10} s`;
+}
+
+function sleep(ms: number): Promise<void> {
+	return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+/**
+ * Open the port, and if that fails, once more at once (macOS: the failed attempt brought the
+ * Bluetooth link up). Throws an Iap2Error ('open') if both fail.
+ */
+async function openPort(port: SerialPortLike, log: (text: string) => void, onStep?: (step: Iap2Step) => void): Promise<void> {
+	const options = { baudRate: BLUETOOTH.baudRate, bufferSize: BLUETOOTH.readBufferSize };
+	let started = Date.now();
+	try {
+		await port.open(options);
+		log(`opened the printer's Bluetooth port in ${seconds(Date.now() - started)}`);
+		return;
+	} catch (error) {
+		log(`opening the Bluetooth port failed after ${seconds(Date.now() - started)} (${describeError(error)}); trying again at once`);
+	}
+	onStep?.('retrying');
+	started = Date.now();
+	try {
+		await port.open(options);
+		log(`opened the printer's Bluetooth port on the second try, in ${seconds(Date.now() - started)}`);
+	} catch (error) {
+		throw new Iap2Error(
+			'open',
+			'transport',
+			`The browser could not open the printer's Bluetooth port (${describeError(error)}). Nothing was sent.`,
+			error
+		);
+	}
+}
+
+interface ImageTransfer {
+	total: number;
+	frames: number;
+	started: number;
+	ackMs: number;
+	ackMaxMs: number;
+	retransmissions: number;
+	packets: number;
+}
+
+export class Iap2Transport implements Transport {
+	readonly port: SerialPortLike;
+
+	readonly #timing: Iap2Timing;
+	readonly #log: (text: string) => void;
+	readonly #link: Iap2Link;
+	#control: Iap2Control | null = null;
+	#eaSession: number | null = null;
+	#eaOpen = false;
+	#writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+	#reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+	#readLoop: Promise<void> | null = null;
+	#onData: ((chunk: Uint8Array) => void) | null = null;
+	#onClose: ((error?: Error) => void) | null = null;
+	/** External Accessory data that came before `start`. */
+	#early: Uint8Array[] = [];
+	#closing = false;
+	#ended = false;
+	#endError: Error | undefined;
+	/** Frames go one after another, whoever calls `send`. */
+	#queue: Promise<void> = Promise.resolve();
+	/** No frame before this time: the gap after the last acknowledgement. */
+	#readyAt = 0;
+	/** File frame pacing: the current interval and when the last file frame started. */
+	#interval: number;
+	#lastFileStart: number | null = null;
+	#promptFrames = 0;
+	#image: ImageTransfer | null = null;
+	readonly #onDisconnect = () => this.#end(new Error('The Bluetooth serial port went away.'));
+
+	private constructor(port: SerialPortLike, timing: Iap2Timing, log: (text: string) => void) {
+		this.port = port;
+		this.#timing = timing;
+		this.#log = log;
+		this.#interval = timing.fileFrameIntervalMs;
+		this.#link = new Iap2Link({
+			write: (bytes) => this.#write(bytes),
+			timing,
+			eaSessionId: IAP2.eaSessionId,
+			initialPsn: IAP2.initialPsn,
+			log
+		});
+		this.#link.onFailure((error) => this.#end(error));
+		port.addEventListener('disconnect', this.#onDisconnect);
+		this.#readLoop = this.#read();
+	}
+
+	/**
+	 * Open the port the user picked (once more at once if the first open fails), set up iAP2 on
+	 * it and start the External Accessory session for the print protocol. Sends no Hannto frame.
+	 * Throws an Iap2Error whose `stage` says how far it got; the port is closed again then.
+	 */
+	static async open(port: SerialPortLike, options: Iap2TransportOptions = {}): Promise<Iap2Transport> {
+		const timing: Iap2Timing = { ...IAP2.timing, ...options.timing };
+		const log = options.log ?? (() => {});
+		await openPort(port, log, options.onStep);
+		if (!port.readable || !port.writable) {
+			await port.close().catch(() => {});
+			throw new Iap2Error('open', 'transport', 'The Bluetooth serial port opened without streams. Nothing was sent.');
+		}
+		options.onStep?.('linking');
+		const transport = new Iap2Transport(port, timing, log);
+		try {
+			await transport.#setUp();
+		} catch (error) {
+			await transport.#shutdown();
+			transport.#ended = true;
+			if (error instanceof Iap2Error) throw error;
+			throw new Iap2Error('setup', 'transport', `Setting up the accessory link failed: ${describeError(error)}`, error);
+		}
+		return transport;
+	}
+
+	/** Link statistics and the current file-frame interval, for tests and the log. */
+	get stats() {
+		return { ...this.#link.stats, intervalMs: this.#interval };
+	}
+
+	start(onData: (chunk: Uint8Array) => void, onClose: (error?: Error) => void): void {
+		if (this.#onData) throw new Error('transport already started');
+		this.#onData = onData;
+		this.#onClose = onClose;
+		for (const data of this.#early.splice(0)) onData(data);
+		if (this.#ended) onClose(this.#endError);
+	}
+
+	/**
+	 * Write whole Hannto frames, each as a message of its own on the External Accessory session,
+	 * paced as above. Resolves once the last one is acknowledged.
+	 */
+	async send(data: Uint8Array<ArrayBuffer>): Promise<void> {
+		// The Bluetooth floor, before anything is wrapped. No address: plaintext frames only.
+		assertSafeBluetoothFrames(data, null);
+		this.#assertOpen();
+		const frames = parseFrames(data);
+		const run = this.#queue.then(async () => {
+			for (const frame of frames) await this.#sendFrame(frame);
+		});
+		this.#queue = run.catch(() => {});
+		return run;
+	}
+
+	/**
+	 * Stop the External Accessory session (if the link still works, waiting at most `closeMs`)
+	 * and close the port. On a Mac, Chrome cannot open it again until it is restarted.
+	 */
+	async close(): Promise<void> {
+		if (this.#closing) return;
+		this.#closing = true;
+		try {
+			if (this.#eaOpen && this.#control && !this.#link.failure) {
+				this.#eaOpen = false;
+				await Promise.race([this.#control.stopSession(IAP2.eaSessionId).catch(() => {}), sleep(this.#timing.closeMs)]);
+			}
+		} finally {
+			await this.#shutdown();
+			this.#end();
+		}
+	}
+
+	/* ------------------------------------------------------------- set-up */
+
+	async #setUp(): Promise<void> {
+		const params = await this.#link.handshake();
+		const { floor } = this.#link;
+		this.#log(
+			`iap2: link up, ${params.maxOutstanding} packets in flight, ${params.maxPacketLength}-byte packets, ` +
+				`control session ${floor.controlSession}, External Accessory session ${floor.eaSession}`
+		);
+		const control = new Iap2Control(this.#link, floor.controlSession as number, { timing: this.#timing, log: (text) => this.#log(`iap2: ${text}`) });
+		this.#control = control;
+		const accessory = await control.identify(IAP2.protocolName);
+		this.#eaSession = floor.eaSession;
+		this.#link.onSession(floor.eaSession as number, (payload) => this.#onEa(payload));
+		await control.startSession(accessory.protocolId, IAP2.eaSessionId);
+		this.#eaOpen = true;
+		this.#readyAt = Date.now() + this.#timing.frameGapMs;
+		this.#log(`iap2: External Accessory session ${IAP2.eaSessionId} started for ${IAP2.protocolName} (protocol ${accessory.protocolId})`);
+	}
+
+	/* ------------------------------------------------------------ sending */
+
+	async #sendFrame(frame: Frame): Promise<void> {
+		const file = frame.channel === CHANNEL.file;
+		if (file && frame.packageNumber === 1) this.#startImage(frame.packageTotal);
+		const paced = file && this.#lastFileStart !== null ? this.#lastFileStart + this.#interval : 0;
+		await sleep(Math.max(this.#readyAt, paced) - Date.now());
+		this.#assertOpen();
+
+		const started = Date.now();
+		if (file) this.#lastFileStart = started;
+		const params = this.#link.params;
+		if (!params || this.#eaSession === null) throw new PrinterError('closed', 'The printer is no longer connected.');
+		const chunk = eaChunkSize(params.maxPacketLength);
+		const payloads: Uint8Array[] = [];
+		for (let offset = 0; offset < frame.raw.length; offset += chunk) {
+			payloads.push(encodeEaPayload(IAP2.eaSessionId, frame.raw.subarray(offset, offset + chunk)));
+		}
+		const result = await this.#link.sendMessage(this.#eaSession, payloads);
+		this.#readyAt = Date.now() + this.#timing.frameGapMs;
+		if (file) this.#paceAfter(frame, result);
+	}
+
+	#startImage(total: number): void {
+		this.#interval = this.#timing.fileFrameIntervalMs;
+		this.#lastFileStart = null;
+		this.#promptFrames = 0;
+		this.#image = { total, frames: 0, started: Date.now(), ackMs: 0, ackMaxMs: 0, retransmissions: 0, packets: 0 };
+	}
+
+	/**
+	 * Back off when the printer is slow to acknowledge a file frame (or one had to be resent):
+	 * double the interval, up to the maximum. After enough prompt frames, halve it again.
+	 */
+	#paceAfter(frame: Frame, result: MessageResult): void {
+		const { slowAckMs, maxFileFrameIntervalMs, speedUpAfterFrames, fileFrameIntervalMs } = this.#timing;
+		const image = this.#image;
+		if (image) {
+			image.frames++;
+			image.packets += result.packets;
+			image.ackMs += result.ms;
+			image.ackMaxMs = Math.max(image.ackMaxMs, result.ms);
+			image.retransmissions += result.retransmissions;
+		}
+		const where = `file frame ${frame.packageNumber}/${frame.packageTotal}`;
+		if (result.ms > slowAckMs || result.retransmissions > 0) {
+			this.#promptFrames = 0;
+			const next = Math.min(maxFileFrameIntervalMs, Math.max(this.#interval * 2, slowAckMs));
+			if (next > this.#interval) {
+				this.#interval = next;
+				const resent = result.retransmissions > 0 ? `, ${result.retransmissions} resend(s)` : '';
+				this.#log(`iap2: ${where} acknowledged after ${result.ms} ms${resent}; slowing to one file frame per ${next} ms`);
+			}
+		} else if (this.#interval > fileFrameIntervalMs && ++this.#promptFrames >= speedUpAfterFrames) {
+			this.#promptFrames = 0;
+			this.#interval = Math.max(fileFrameIntervalMs, Math.round(this.#interval / 2));
+			this.#log(`iap2: ${where}: the printer keeps up again; one file frame per ${this.#interval} ms`);
+		}
+		if (image && frame.packageNumber === frame.packageTotal) {
+			const took = Date.now() - image.started;
+			this.#log(
+				`iap2: ${image.frames} file frames in ${seconds(took)} (${image.packets} packets, ` +
+					`${image.retransmissions} resent; acknowledged in ${Math.round(image.ackMs / Math.max(1, image.frames))} ms ` +
+					`on average, ${image.ackMaxMs} ms at most; one frame per ${this.#interval} ms at the end)`
+			);
+			this.#image = null;
+		}
+	}
+
+	async #write(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+		if (this.#ended || !this.port.writable) throw new PrinterError('closed', 'The printer is no longer connected.');
+		this.#writer ??= this.port.writable.getWriter();
+		await this.#writer.write(bytes);
+	}
+
+	#assertOpen(): void {
+		if (this.#closing || this.#ended) {
+			throw this.#link.failure && !this.#closing
+				? new PrinterError('closed', `The printer is no longer connected. ${this.#link.failure.message}`)
+				: new PrinterError('closed', 'The printer is no longer connected.');
+		}
+	}
+
+	/* ---------------------------------------------------------- receiving */
+
+	#onEa(payload: Uint8Array): void {
+		let sessionId: number;
+		let data: Uint8Array;
+		try {
+			({ sessionId, data } = parseEaPayload(payload));
+		} catch (error) {
+			this.#log(`iap2: ${describeError(error)}`);
+			return;
+		}
+		if (sessionId !== IAP2.eaSessionId) {
+			this.#log(`iap2: ignored ${data.length} byte(s) for External Accessory session ${sessionId}`);
+			return;
+		}
+		if (data.length === 0) return;
+		if (this.#onData) this.#onData(data);
+		else this.#early.push(data.slice());
+	}
+
+	async #read(): Promise<void> {
+		// After a recoverable error the port hands out a new `readable`; after a fatal one it is null.
+		while (!this.#closing && this.port.readable) {
+			const reader = this.port.readable.getReader();
+			this.#reader = reader;
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) {
+						if (!this.#closing) this.#end(new Error('The Bluetooth connection was lost.'));
+						return;
+					}
+					if (value && value.length > 0) this.#link.receive(value);
+				}
+			} catch (error) {
+				if (this.#closing) return;
+				if (!this.port.readable) {
+					this.#end(new Error(describeError(error)));
+					return;
+				}
+			} finally {
+				reader.releaseLock();
+				this.#reader = null;
+			}
+		}
+		if (!this.#closing) this.#end(new Error('The Bluetooth connection was lost.'));
+	}
+
+	/* ------------------------------------------------------------ closing */
+
+	/** Stop the link, release the streams and close the port. */
+	async #shutdown(): Promise<void> {
+		this.#closing = true;
+		this.#link.close();
+		this.port.removeEventListener('disconnect', this.#onDisconnect);
+		await this.#reader?.cancel().catch(() => {});
+		await this.#readLoop?.catch(() => {});
+		const writer = this.#writer;
+		this.#writer = null;
+		if (writer) {
+			await writer.abort().catch(() => {});
+			writer.releaseLock();
+		}
+		await this.port.close().catch(() => {});
+	}
+
+	#end(error?: Error): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		this.#endError = this.#closing ? undefined : error;
+		this.#onClose?.(this.#endError);
+		// The link failed or went away by itself: still release the port.
+		if (error && !this.#closing) void this.close();
+	}
+}
