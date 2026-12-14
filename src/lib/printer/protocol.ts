@@ -14,6 +14,7 @@
  * look on the wire (USB text above, or Hannto frames, plaintext or legacy, see bluetooth.ts),
  * and everything else (queue, allowlist, timeouts, idle check, job polling) stays exactly as it is.
  */
+import { NOT_ACTIVATED_CODE } from './bluetooth';
 import { JOB, TIMING, TRANSFER } from './config';
 import { describeErrorCode, errorCodeOf } from './error-codes';
 import { PrinterError, isPrinterError } from './errors';
@@ -823,7 +824,10 @@ export class PrinterClient {
 						: `The printer reports the job as "${jobState}".`;
 				throw new PrinterError('job-failed', message, jobState);
 			}
-			if (activeMs >= jobTimeoutMs || pendingMs >= maxPendingMs) {
+			// The waiting budget applies only while the job still waits: once it prints again
+			// (Resume just before the limit), only the job timeout does.
+			const waitingNow = jobState === 'pending' || (jobState === null && previous === 'pending');
+			if (activeMs >= jobTimeoutMs || (waitingNow && pendingMs >= maxPendingMs)) {
 				const waiting =
 					lastState === 'pending'
 						? ' It is most likely out of paper: load paper, then press Resume, or Cancel.'
@@ -873,6 +877,10 @@ export class PrinterClient {
 				const rejection = this.#wire.errorEvents ? findErrorEventAt(buffer) : null;
 				if (rejection) {
 					const { event, end } = rejection;
+					// -8201 is the printer refusing the command it just got (it could not read it):
+					// this request's answer alone. Any other report (a jam, no paper) is also a
+					// running job's, which must not lose it to whatever request was waiting.
+					if (event.code !== NOT_ACTIVATED_CODE) this.#keepJobError(buffer.slice(0, end));
 					const error = new PrinterError(
 						'rpc',
 						`The printer rejected ${method}: ${describeErrorEvent(event)}`,

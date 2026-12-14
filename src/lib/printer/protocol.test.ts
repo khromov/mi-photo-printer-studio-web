@@ -488,6 +488,19 @@ describe('print job', () => {
 		});
 	});
 
+	it('keeps following a job resumed right at the end of its waiting budget', async () => {
+		// Pending until the last poll inside the budget, then printing: the poll that sees it
+		// printing again pushes the waiting time over, but the job no longer waits.
+		const pendingPolls = TIMING.maxPendingMs / TIMING.pollIntervalMs;
+		const { client } = connect({
+			jobStates: [...Array<string>(pendingPolls).fill('pending'), 'printing', 'printing', 'finished']
+		});
+		const job = client.print(fakeJpeg(3000));
+		await expect(after((pendingPolls + 10) * (TIMING.pollIntervalMs + 100), job)).resolves.toMatchObject({
+			jobState: 'finished'
+		});
+	});
+
 	it('follows a job it had stopped waiting on, sending only job_info and mixed_status', async () => {
 		const states = ['pending'];
 		const { printer, client } = connect({ jobStates: states });

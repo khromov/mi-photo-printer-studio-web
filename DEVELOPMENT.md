@@ -126,8 +126,9 @@ Verified on real hardware with a Python script, ported in
   transfer; `mixed_status` and `big_data` had said nothing beforehand). The printer then
   waits for `resume_printer {}`, so time spent `pending` has its own budget of 15 minutes
   (`maxPendingMs`) and does not count against the 3; an interval that began pending (a frozen
-  tab, say) counts as pending. When either runs out the app stops waiting and, if the job was
-  pending, says to load paper and press Resume or Cancel.
+  tab, say) counts as pending, and the 15 minutes apply only while the job still waits. When
+  either runs out the app stops waiting and, if the job was pending, says to load paper and
+  press Resume or Cancel.
 
 WebUSB specifics: `open()`, `selectConfiguration(1)` only if no configuration is active,
 `claimInterface(2)`. `transferIn` cannot time out or be cancelled, so one reader loop
@@ -162,9 +163,10 @@ then), and still after the app stopped with the job on the printer (an error rep
 timeout), until the printer reports the job finished, cancelled or aborted; only for a job
 printed on the current connection. Pressed on a stopped job, the app follows the job again
 (`followJob`: `job_info` only), so the panel shows it print or end. The client refuses either
-once it has seen the job end, even if pressed just before. A refusal of either
-(`event.rpt_err`) is that button's answer and is shown under it; it is not taken as the job's
-error. Every verified write goes out only with the parameters its entry produces.
+once it has seen the job end, even if pressed just before. A refusal of either (`-8201` in
+`event.rpt_err`, the printer could not read the command) is that button's answer alone and is
+shown under it; any other report that arrives meanwhile (a jam) is the job's error too. Every
+verified write goes out only with the parameters its entry produces.
 
 Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
 and both Bluetooth transports have their own floor, which the bridge applies again:
