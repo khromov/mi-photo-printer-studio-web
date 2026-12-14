@@ -1261,3 +1261,92 @@ describe('which Bluetooth route the browser gets', () => {
 		expect(windows.accessoryBluetooth).toBe(false);
 	});
 });
+
+describe('Cancel and Resume under a print', () => {
+	/** Short waits, so a job left pending stops being followed quickly. */
+	const QUICK = { rpcMs: 300, jobInfoMs: 300, pollIntervalMs: 5, jobTimeoutMs: 300, maxPendingMs: 150 };
+
+	/**
+	 * Connected directly to a fake printer whose job stays `pending` (out of paper) until
+	 * Resume (then it prints and finishes) or Cancel (then it is cancelled).
+	 */
+	async function pendingPrint(extra: FakePrinterOptions = {}) {
+		const states = ['pending'];
+		const links = serialLinks({
+			activated: true,
+			jobStates: states,
+			methods: {
+				resume_printer: () => {
+					states.push('printing', 'finished');
+					return ['OK'];
+				},
+				cancel_job: () => {
+					states.push('cancelled');
+					return ['OK'];
+				}
+			},
+			...extra
+		});
+		const printer = new Printer({ timing: QUICK });
+		printer.bluetoothSupported = true;
+		printer.bridgeSupported = true;
+		printer.isMac = false;
+		printer.bluetoothMac = TEST_BLUETOOTH_MAC;
+		current = printer;
+		await printer.connectBluetooth();
+		expect(printer.connection).toBe('connected');
+		return { printer, links };
+	}
+
+	it('offers them on a job left waiting for paper, and following it again after Resume shows it finish', async () => {
+		const { printer, links } = await pendingPrint();
+		await printer.print(async () => jpeg(3000));
+		expect(printer.job).toMatchObject({ phase: 'error', failedIn: 'printing', jobState: 'pending' });
+		expect(printer.job.message).toMatch(/out of paper.*Resume/);
+		expect(printer.jobControls).toBe(true);
+
+		await printer.applySetting('resume_printer', null);
+		await vi.waitFor(() => expect(printer.job.phase).toBe('finished'));
+		expect(printer.jobControls).toBe(false);
+		expect(links[0].commands.map((command) => command.method)).toContain('resume_printer');
+	});
+
+	it('after Cancel on a stopped job, follows it to "cancelled" and stops offering the controls', async () => {
+		const { printer } = await pendingPrint();
+		await printer.print(async () => jpeg(3000));
+		const jobId = printer.job.jobId;
+		await printer.applySetting('cancel_job', jobId ?? null);
+		await vi.waitFor(() => expect(printer.job.message).toBe('The print was cancelled.'));
+		expect(printer.job.phase).toBe('error');
+		expect(printer.jobControls).toBe(false);
+	});
+
+	it('does not offer them for a job from an earlier connection', async () => {
+		const { printer } = await pendingPrint();
+		await printer.print(async () => jpeg(3000));
+		expect(printer.jobControls).toBe(true);
+		await printer.disconnect();
+		expect(printer.jobControls).toBe(false);
+		await printer.connectBluetooth();
+		expect(printer.connection).toBe('connected');
+		// The panel still shows that job, but this printer may never have had it.
+		expect(printer.job.jobId).toBeDefined();
+		expect(printer.jobControls).toBe(false);
+	});
+
+	it('does not offer them after a transfer that stopped part way', async () => {
+		const { printer } = await pendingPrint({ errorEventAfterFileFrames: 2 });
+		await printer.print(async () => jpeg(20000));
+		expect(printer.job).toMatchObject({ phase: 'error', failedIn: 'sending' });
+		expect(printer.job.jobId).toBeDefined();
+		expect(printer.jobControls).toBe(false);
+	});
+
+	it('drops a setting error from a connection that went away meanwhile', async () => {
+		const { printer } = await pendingPrint({ silentMethods: ['clean_data'] });
+		const pending = printer.applySetting('clean_data', null);
+		await printer.disconnect();
+		await pending;
+		expect(printer.settingError).toBeNull();
+	});
+});

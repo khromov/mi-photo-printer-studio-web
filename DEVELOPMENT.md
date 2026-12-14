@@ -124,9 +124,10 @@ Verified on real hardware with a Python script, ported in
 - `job_info [job_id]` every 2 s until `finished` / `canceled` / `aborted` (3 min timeout).
   Out of paper shows as `pending` (seen on a 1S: yellow light, `print_time` 0, after a clean
   transfer; `mixed_status` and `big_data` had said nothing beforehand). The printer then
-  waits for `resume_printer {}`, so the 3 minutes do not run while the job is `pending`, up to
-  15 more minutes in all (`maxPendingMs`); then the app stops waiting and says to load paper
-  and press Resume or Cancel.
+  waits for `resume_printer {}`, so time spent `pending` has its own budget of 15 minutes
+  (`maxPendingMs`) and does not count against the 3; an interval that began pending (a frozen
+  tab, say) counts as pending. When either runs out the app stops waiting and, if the job was
+  pending, says to load paper and press Resume or Cancel.
 
 WebUSB specifics: `open()`, `selectConfiguration(1)` only if no configuration is active,
 `claimInterface(2)`. `transferIn` cannot time out or be cancelled, so one reader loop
@@ -158,9 +159,12 @@ When something goes wrong the app stops and reports where. It never sends a canc
 resume on its own to "recover": those are the **Cancel** and **Resume** buttons under a
 print. They are there once the printer has the whole photo (the transfer holds the link until
 then), and still after the app stopped with the job on the printer (an error report, a
-timeout), until the printer reports the job finished, cancelled or aborted. A refusal of
-either (`event.rpt_err`) is that button's answer and is shown under it; it is not taken as
-the job's error.
+timeout), until the printer reports the job finished, cancelled or aborted; only for a job
+printed on the current connection. Pressed on a stopped job, the app follows the job again
+(`followJob`: `job_info` only), so the panel shows it print or end. The client refuses either
+once it has seen the job end, even if pressed just before. A refusal of either
+(`event.rpt_err`) is that button's answer and is shown under it; it is not taken as the job's
+error. Every verified write goes out only with the parameters its entry produces.
 
 Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
 and both Bluetooth transports have their own floor, which the bridge applies again:
@@ -238,7 +242,8 @@ The reverse engineering behind both is in private research notes, not in this re
 | The lock belongs to the RFCOMM link, not the External Accessory session | **verified live**, read-only: plaintext first, session stopped and started again (same or new id), then legacy: -8201; legacy first locks out plaintext the same way |
 | The two macOS quirks (first open fails after 10 s, one open per Chrome run) and the app's handling of them | **verified live**: retry, Disconnect notice, the next connect through the bridge, a reloaded page falling back to the bridge, direct again after quitting Chrome |
 | A refused bridge open right after Chrome's failed opens, retried | **verified live**: refused on every such attempt; one retry through a new session connected in two runs of three, hence up to three |
-| The direct route on a Mac in Edge, on older macOS, with a printer not added to Mi Home | not tried on hardware (legacy is the same for every 1S, and works on one not added to Mi Home through the bridge; on this route it is tested against the fake printer) |
+| The direct route on a Mac with a printer not added to Mi Home | **verified live** in Chrome 159 (2026-12-14): connected, status, and a whole photo sent (289 frames in 72.4 s, no resends); the job then waited for paper (`pending`) |
+| The direct route on a Mac in Edge, on older macOS | not tried on hardware (tested against the fake printer) |
 | Web Serial in Firefox on macOS | **cannot work**: it opens the system's tty for the printer, which passes no bytes (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
 

@@ -83,6 +83,11 @@ export interface SettingEntry {
 	 */
 	needsJob?: boolean;
 	/**
+	 * A control for the current print job (cancel, resume): refused once the client has seen
+	 * that job end, even if it was pressed just before.
+	 */
+	jobControl?: boolean;
+	/**
 	 * Another action the client sends right after this one succeeds, as the official app does
 	 * (after a cleaning starts, it resets the cleaning reminder). Its failure is only logged.
 	 */
@@ -248,6 +253,7 @@ export const SETTINGS: readonly SettingEntry[] = [
 		// The UI passes the current job id as value.
 		write: { method: 'cancel_job', params: (jobId) => [jobId] },
 		needsJob: true,
+		jobControl: true,
 		status: 'verified'
 	},
 	{
@@ -257,6 +263,7 @@ export const SETTINGS: readonly SettingEntry[] = [
 		kind: 'action',
 		placement: 'print-progress',
 		write: { method: 'resume_printer', params: () => ({}) },
+		jobControl: true,
 		status: 'verified'
 	},
 

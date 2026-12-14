@@ -215,8 +215,34 @@ function isVerifiedSettingCommand(
 		(entry) =>
 			entry.status === 'verified' &&
 			((entry.read !== undefined && commandKey(entry.read) === key) ||
-				(entry.write !== undefined && entry.write.method === method))
+				(entry.write !== undefined && entry.write.method === method && isWriteOf(entry, params)))
 	);
+}
+
+/**
+ * Parameters a verified entry's `write` can produce: exactly its own for an action (a job id
+ * for one with `needsJob`), one of its values for a toggle or select. A number's range is
+ * checked by `assertWritable`.
+ */
+function isWriteOf(entry: SettingEntry, params: unknown): boolean {
+	const write = entry.write;
+	if (!write) return false;
+	const key = commandKey({ method: write.method, params });
+	const produces = (value: SettingValue) => commandKey({ method: write.method, params: write.params(value) }) === key;
+	switch (entry.kind) {
+		case 'action':
+			return entry.needsJob
+				? Array.isArray(params) && params.length === 1 && isJobId(params[0])
+				: produces(null);
+		case 'toggle':
+			return produces(true) || produces(false);
+		case 'select':
+			return entry.options?.some((option) => produces(option.value)) ?? false;
+		case 'number':
+			return true;
+		case 'info':
+			return false;
+	}
 }
 
 /**
@@ -226,11 +252,13 @@ function isVerifiedSettingCommand(
  *   settings  the read/write command of a registry entry whose status is 'verified'
  *
  * Today the verified settings are the reads get_prop ["big_data"] and device_status {}, and
- * three actions: clean ["mint"] (a print-head cleaning pass), cancel_job [id] and
- * resume_printer {} (the job controls, sent only when the person presses them).
+ * four actions, each with exactly its own parameters: clean ["mint"] (a print-head cleaning
+ * pass), clean_data {"delay_times":20} (the cleaning reminder), and the job controls
+ * cancel_job [id] and resume_printer {}, sent only when the person presses them.
  *
- * Everything else throws before a single byte is written: unverified entries (confirm_job,
- * clean_data), any set_* or other get_prop that no verified entry declares, and everything
+ * Everything else throws before a single byte is written: the unverified confirm_job, other
+ * parameters for a verified method, any set_* or other get_prop that no verified entry
+ * declares, and everything
  * on the hard denylist (firmware, OTA, reset, reboot, service modes, …), which stays
  * refused even if a registry entry asks for it. The
  * debug shell is unreachable anyway: only "cmd json" and "cmd data" frames are ever built.
@@ -442,6 +470,8 @@ export class PrinterClient {
 	#nextId: number;
 	#closed = false;
 	#printing = false;
+	/** The last job this client printed or followed has ended (finished, cancelled, aborted). */
+	#jobEnded = false;
 	#activeJobId: number | null = null;
 	/** An id-less error event that arrived between requests while a job was running. */
 	#jobError: PrinterErrorEvent | null = null;
@@ -548,6 +578,10 @@ export class PrinterClient {
 		assertAllowedCommand(write.method, params, this.#registry);
 		const { result } = await this.#exclusive(async () => {
 			if (entry?.needsIdle) assertReadyToPrint(await this.#status());
+			// Pressed while a job_info had the wire, which then said the job had ended.
+			if (entry?.jobControl && this.#jobEnded) {
+				throw new PrinterError('forbidden', 'That print has already ended. Nothing was sent.');
+			}
 			return this.#rpc(write.method, params, this.#timing.rpcMs);
 		});
 		const read = entry?.read;
@@ -583,6 +617,7 @@ export class PrinterClient {
 		if (this.#printing) throw new PrinterError('busy', 'A print is already in progress.');
 		this.#printing = true;
 		this.#jobError = null;
+		this.#jobEnded = false;
 		try {
 			// One uninterrupted turn on the wire for check + create + data, so nothing else
 			// (a status refresh, say) can slip in between the idle check and the last chunk.
@@ -590,6 +625,32 @@ export class PrinterClient {
 			await this.#waitForJob(jobId, onProgress);
 			const status = await this.getStatus().catch(() => null);
 			return { jobId, jobState: 'finished', bytes: jpeg.length, chunks, status };
+		} finally {
+			this.#printing = false;
+			this.#activeJobId = null;
+			this.#jobError = null;
+		}
+	}
+
+	/**
+	 * Follow a job already on the printer until it finishes, as `print` does after the
+	 * transfer: after the person pressed Resume or Cancel on a print the app had stopped
+	 * following (a timeout, say). Sends nothing but `job_info` and, at the end, `mixed_status`.
+	 */
+	async followJob(
+		jobId: number,
+		onProgress: (progress: PrintProgress) => void = () => {}
+	): Promise<{ jobId: number; jobState: 'finished'; status: MixedStatus | null }> {
+		if (!isJobId(jobId)) throw new PrinterError('forbidden', `${JSON.stringify(jobId)} is not a job id.`);
+		if (this.#printing) throw new PrinterError('busy', 'A print is already in progress.');
+		this.#printing = true;
+		this.#jobError = null;
+		this.#jobEnded = false;
+		this.#activeJobId = jobId;
+		try {
+			await this.#waitForJob(jobId, onProgress);
+			const status = await this.getStatus().catch(() => null);
+			return { jobId, jobState: 'finished', status };
 		} finally {
 			this.#printing = false;
 			this.#activeJobId = null;
@@ -717,10 +778,13 @@ export class PrinterClient {
 
 	async #waitForJob(jobId: number, onProgress: (progress: PrintProgress) => void): Promise<void> {
 		const { jobTimeoutMs, maxPendingMs } = this.#timing;
-		let deadline = Date.now() + jobTimeoutMs;
-		// Pending time stops the clock, but only this far: the wait always ends.
-		const hardDeadline = deadline + maxPendingMs;
+		// Two budgets: time the job spends `pending` waits for the person (paper, then Resume),
+		// so it has its own, longer one; everything else counts against the job timeout. Either
+		// running out ends the wait (the job stays on the printer).
+		let activeMs = 0;
+		let pendingMs = 0;
 		let polledAt = Date.now();
+		let previous: string | null = null;
 		let lastState: string | null = null;
 		for (;;) {
 			let jobState: string | null = null;
@@ -732,13 +796,16 @@ export class PrinterClient {
 				if (!isPrinterError(error, 'timeout') || this.#closed) throw error;
 			}
 			if (jobState !== null) lastState = jobState;
-			// A pending job waits for the person (most often for paper, then Resume), who can also
-			// cancel it: the clock stops meanwhile, so the wait is not cut short under them.
+			// The time since the last poll was spent waiting if the job was pending at either end:
+			// a frozen tab can stretch one interval, and the person may have pressed Resume in it.
 			const polled = Date.now();
-			if (jobState === 'pending') deadline = Math.min(hardDeadline, deadline + polled - polledAt);
+			if (jobState === 'pending' || previous === 'pending') pendingMs += polled - polledAt;
+			else activeMs += polled - polledAt;
 			polledAt = polled;
+			if (jobState !== null) previous = jobState;
 			onProgress({ phase: 'printing', jobId, jobState });
 
+			if (isEndedJobState(jobState)) this.#jobEnded = true;
 			if (jobState === 'finished') return;
 			if (this.#jobError) {
 				throw new PrinterError(
@@ -756,7 +823,7 @@ export class PrinterClient {
 						: `The printer reports the job as "${jobState}".`;
 				throw new PrinterError('job-failed', message, jobState);
 			}
-			if (Date.now() >= deadline) {
+			if (activeMs >= jobTimeoutMs || pendingMs >= maxPendingMs) {
 				const waiting =
 					lastState === 'pending'
 						? ' It is most likely out of paper: load paper, then press Resume, or Cancel.'
