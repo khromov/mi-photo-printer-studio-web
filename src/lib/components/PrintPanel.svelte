@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { describeErrorCode } from '../printer/error-codes';
-	import { SETTINGS, UNVERIFIED_LABEL, isSettingEnabled } from '../printer/settings';
+	import { SETTINGS, isSettingEnabled } from '../printer/settings';
 	import { editor } from '../state/editor.svelte';
 	import { printer, type JobPhase } from '../state/printer.svelte';
 
@@ -26,6 +26,9 @@
 	const jobActions = SETTINGS.filter((entry) => entry.placement === 'print-progress');
 
 	const job = $derived(printer.job);
+	const jobActionError = $derived(
+		jobActions.some((action) => action.id === printer.settingError?.id) ? printer.settingError : null
+	);
 	/** The step the job is in, or the one it failed in. */
 	const reachedStep = $derived(
 		stepOf(job.phase === 'error' ? (job.failedIn ?? 'preparing') : job.phase)
@@ -138,8 +141,8 @@
 				<p class="line mono" aria-live={job.phase === 'finished' ? 'polite' : 'off'}>{line}</p>
 				{#if job.phase === 'printing' && job.jobState === 'pending'}
 					<p class="hint">
-						The job is pending. That is how the printer reportedly shows it is out of paper; load a
-						sheet and it should carry on.
+						The printer is waiting, most often because it is out of paper (its light turns yellow). Load
+						paper, then press Resume.
 					</p>
 				{/if}
 			{:else}
@@ -149,20 +152,20 @@
 				</p>
 			{/if}
 
-			{#if printer.jobActive || job.phase === 'error'}
+			{#if printer.jobControls}
 				<div class="job-actions">
-					{#each jobActions as action (action.id)}
+					{#each jobActions.filter(isSettingEnabled) as action (action.id)}
 						<button
 							type="button"
 							class="btn btn-small"
-							disabled={!isSettingEnabled(action) || !printer.connected || printer.settingBusy !== null}
+							disabled={printer.settingBusy !== null}
 							onclick={() => printer.applySetting(action.id, job.jobId ?? null)}
 						>
 							{action.label}
 						</button>
 					{/each}
-					{#if jobActions.some((action) => action.status !== 'verified')}
-						<p class="hint">Cancel and resume are {UNVERIFIED_LABEL}, so they are switched off.</p>
+					{#if jobActionError}
+						<p class="problem" role="alert">{jobActionError.message}</p>
 					{/if}
 				</div>
 			{/if}
@@ -299,9 +302,8 @@
 		gap: 8px;
 	}
 
-	.job-actions .hint {
+	.job-actions .problem {
 		flex-basis: 100%;
-		font-size: 12.5px;
 	}
 
 	.dismiss {

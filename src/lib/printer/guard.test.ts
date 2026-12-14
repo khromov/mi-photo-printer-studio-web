@@ -186,10 +186,10 @@ describe('transport denylist', () => {
 		expect(() => assertSafeFrame(encodeDataPacket(1, new Uint8Array(10209)))).toThrowError(forbidden);
 	});
 
-	it('leaves the registry\'s unverified calls to the registry gate, not to this denylist', () => {
-		// These are blocked one layer up while their registry entries are 'unverified'
-		// (see protocol.test.ts). The denylist is only the floor that can never be lifted,
-		// so it must not swallow calls that may be enabled later.
+	it('leaves the registry\'s calls to the registry gate, not to this denylist', () => {
+		// The registry decides which of these may be sent (see protocol.test.ts). The denylist
+		// is only the floor that can never be lifted, so it must not swallow calls that are, or
+		// may later be, enabled there.
 		const later: Array<[string, unknown]> = [
 			['cancel_job', [1]],
 			['resume_printer', {}],

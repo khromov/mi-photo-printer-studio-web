@@ -238,7 +238,9 @@ describe('PrinterClient over Bluetooth', () => {
 
 	it('keeps the allowlist: unverified settings and unknown methods never reach the printer', async () => {
 		const { printer, client } = setup();
-		await expect(client.writeSetting('cancel_job', null)).rejects.toMatchObject({ code: 'unverified' });
+		await expect(client.writeSetting('confirm_job', 1)).rejects.toMatchObject({ code: 'unverified' });
+		await expect(client.writeSetting('no_such_setting', 1)).rejects.toMatchObject({ code: 'forbidden' });
+		await expect(client.writeSetting('cancel_job', null)).rejects.toMatchObject({ code: 'forbidden' });
 		expect(printer.frames).toHaveLength(0);
 	});
 });
@@ -330,6 +332,45 @@ describe('printing over Bluetooth', () => {
 		await expect(client.print(jpeg(100))).rejects.toMatchObject({ code: 'not-ready' });
 		expect(printer.commands.map((command) => command.method)).toEqual(['mixed_status']);
 		expect(printer.fileFrames).toHaveLength(0);
+	});
+
+	it('keeps the print going when the printer refuses Resume pressed under it', async () => {
+		// The refusal is the Resume's answer, not the job's: it must not end the print.
+		const { printer, client } = setup({
+			jobStates: [...Array<string>(8).fill('pending'), 'printing', 'finished'],
+			errorEventMethods: ['resume_printer']
+		});
+		let pressed: Promise<unknown> | null = null;
+		const result = client.print(jpeg(3000), (progress) => {
+			if (progress.phase === 'printing' && progress.jobState === 'pending' && !pressed) {
+				pressed = client.writeSetting('resume_printer', null);
+				pressed.catch(() => {});
+			}
+		});
+		await expect(result).resolves.toMatchObject({ jobState: 'finished' });
+		await expect(pressed).rejects.toMatchObject({ code: 'rpc', message: expect.stringMatching(/resume_printer/) });
+		expect(printer.commands.map((command) => command.method)).toContain('resume_printer');
+	});
+
+	it('keeps a jam the printer reports while a Resume waits: it is the job\'s error too', async () => {
+		const { printer, client } = setup({
+			jobStates: Array<string>(50).fill('pending'),
+			silentMethods: ['resume_printer']
+		});
+		let pressed: Promise<unknown> | null = null;
+		const result = client.print(jpeg(3000), (progress) => {
+			if (progress.phase === 'printing' && progress.jobState === 'pending' && !pressed) {
+				// No answer to the Resume; the printer reports a paper jam instead.
+				injectAfterNextSend(
+					printer,
+					printer.bluetoothFrame('{"method":"event.rpt_err","params":{"code":-7104,"message":"jam"}}')
+				);
+				pressed = client.writeSetting('resume_printer', null);
+				pressed.catch(() => {});
+			}
+		});
+		await expect(result).rejects.toMatchObject({ code: 'job-failed', message: expect.stringMatching(/-7104|jam/i) });
+		await expect(pressed).rejects.toMatchObject({ code: 'rpc', message: expect.stringMatching(/resume_printer/) });
 	});
 
 	it('stops the transfer at the first error report and cancels nothing', async () => {

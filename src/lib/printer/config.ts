@@ -324,6 +324,12 @@ export const TIMING = {
 	/** Unacknowledged (Bluetooth) image writes slower than this are noted in the wire log. */
 	slowWriteNoteMs: 2000,
 	jobTimeoutMs: 180000,
+	/**
+	 * A job the printer reports as `pending` waits for the person (out of paper: load it, then
+	 * Resume), so that time does not count against `jobTimeoutMs`, up to this much in all. After
+	 * it the app stops waiting (the job stays on the printer, and Cancel / Resume stay offered).
+	 */
+	maxPendingMs: 15 * 60_000,
 	/** How often the UI refreshes `mixed_status` while idle. */
 	statusPollMs: 5000,
 	/**

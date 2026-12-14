@@ -8,6 +8,7 @@ import {
 	encodeDataPacket,
 	encodeJsonCommand,
 	findJsonReply,
+	isEndedJobState,
 	isReadyToPrint,
 	splitChunks
 } from './protocol';
@@ -387,17 +388,175 @@ describe('print job', () => {
 		expect(methods(printer).slice(2)).toEqual(['job_info', 'job_info']);
 	});
 
-	it('gives up after the job timeout without cancelling a pending job', async () => {
-		const { printer, client } = connect({ jobStates: ['pending'] });
+	it('says a cancelled job was cancelled', async () => {
+		const { client } = connect({ jobStates: ['printing', 'cancelled'] });
+		await expect(after(TIMING.pollIntervalMs + 50, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
+			code: 'job-failed',
+			message: 'The print was cancelled.'
+		});
+	});
+
+	it('waits on a pending job past the job timeout (out of paper), sending nothing of its own', async () => {
+		// Pending for about 4 minutes, longer than the timeout, then it prints.
+		const polls = Math.ceil((TIMING.jobTimeoutMs + 60000) / TIMING.pollIntervalMs);
+		const { printer, client } = connect({
+			jobStates: [...Array<string>(polls).fill('pending'), 'printing', 'finished']
+		});
 		const seen: (string | null)[] = [];
 		const job = client.print(fakeJpeg(3000), (p) => {
 			if (p.phase === 'printing') seen.push(p.jobState);
 		});
-		await expect(after(TIMING.jobTimeoutMs + 5000, job)).rejects.toMatchObject({
-			code: 'job-failed',
-			message: expect.stringContaining('pending')
+		await expect(after((polls + 5) * (TIMING.pollIntervalMs + 100), job)).resolves.toMatchObject({
+			jobState: 'finished'
 		});
-		expect(new Set(seen)).toEqual(new Set(['pending']));
+		expect(seen.filter((state) => state === 'pending').length).toBe(polls);
+		expect(new Set(methods(printer))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
+	});
+
+	it('runs the clock again once the job is no longer pending', async () => {
+		const polls = 50; // about 100 s pending
+		const { printer, client } = connect({
+			jobStates: [...Array<string>(polls).fill('pending'), 'printing']
+		});
+		let settled = false;
+		const job = client.print(fakeJpeg(3000));
+		job.then(
+			() => (settled = true),
+			() => (settled = true)
+		);
+		// Past the timeout counted from the start, but not from the end of `pending`.
+		await vi.advanceTimersByTimeAsync(TIMING.jobTimeoutMs + 20000);
+		expect(settled).toBe(false);
+		await expect(after(polls * TIMING.pollIntervalMs + 20000, job)).rejects.toMatchObject({
+			code: 'job-failed',
+			message: expect.stringContaining('"printing"')
+		});
+		expect(methods(printer)).not.toContain('cancel_job');
+	});
+
+	it('cancels job 0 like any other: the same job id rule as printing', async () => {
+		const { printer, client } = connect({ methods: { cancel_job: () => ['OK'] } });
+		await after(5, client.writeSetting('cancel_job', 0));
+		expect(printer.frames.map(ascii)).toEqual(['cmd json\n{"method":"cancel_job","params":[0],"id":1}']);
+	});
+
+	it('stops waiting on a job pending for too long, says why, and cancels nothing', async () => {
+		const { printer, client } = connect({ jobStates: ['pending'] });
+		let settled = false;
+		const job = client.print(fakeJpeg(3000));
+		job.then(
+			() => (settled = true),
+			() => (settled = true)
+		);
+		// Well past the plain timeout: still waiting for paper.
+		await vi.advanceTimersByTimeAsync(TIMING.jobTimeoutMs * 3);
+		expect(settled).toBe(false);
+		await expect(after(TIMING.maxPendingMs, job)).rejects.toMatchObject({
+			code: 'job-failed',
+			message: expect.stringMatching(/"pending".*out of paper.*Resume/)
+		});
+		expect(new Set(methods(printer))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
+	});
+
+	it('counts a long gap that began while pending (a frozen tab) as waiting, not printing', async () => {
+		const { client } = connect({ jobStates: ['pending', 'printing', 'printing', 'finished'] });
+		let frozen = false;
+		const job = client.print(fakeJpeg(3000), (p) => {
+			if (p.phase === 'printing' && p.jobState === 'pending' && !frozen) {
+				frozen = true;
+				// Timers stood still for 3.5 minutes (more than the job timeout); the clock did not.
+				vi.setSystemTime(Date.now() + 210_000);
+			}
+		});
+		await expect(after(10 * TIMING.pollIntervalMs, job)).resolves.toMatchObject({ jobState: 'finished' });
+	});
+
+	it('gives a job resumed late in its pending wait the whole print budget', async () => {
+		// Pending for 14 minutes, then printing for 2.5: neither budget runs out.
+		const pendingPolls = Math.floor((14 * 60_000) / TIMING.pollIntervalMs);
+		const printingPolls = Math.floor(150_000 / TIMING.pollIntervalMs);
+		const { client } = connect({
+			jobStates: [
+				...Array<string>(pendingPolls).fill('pending'),
+				...Array<string>(printingPolls).fill('printing'),
+				'finished'
+			]
+		});
+		const job = client.print(fakeJpeg(3000));
+		await expect(after((pendingPolls + printingPolls + 5) * (TIMING.pollIntervalMs + 100), job)).resolves.toMatchObject({
+			jobState: 'finished'
+		});
+	});
+
+	it('keeps following a job resumed right at the end of its waiting budget', async () => {
+		// Pending until the last poll inside the budget, then printing: the poll that sees it
+		// printing again pushes the waiting time over, but the job no longer waits.
+		const pendingPolls = TIMING.maxPendingMs / TIMING.pollIntervalMs;
+		const { client } = connect({
+			jobStates: [...Array<string>(pendingPolls).fill('pending'), 'printing', 'printing', 'finished']
+		});
+		const job = client.print(fakeJpeg(3000));
+		await expect(after((pendingPolls + 10) * (TIMING.pollIntervalMs + 100), job)).resolves.toMatchObject({
+			jobState: 'finished'
+		});
+	});
+
+	it('follows a job it had stopped waiting on, sending only job_info and mixed_status', async () => {
+		const states = ['pending'];
+		const { printer, client } = connect({ jobStates: states });
+		const stopped = await after(TIMING.jobTimeoutMs + TIMING.maxPendingMs + 5000, client.print(fakeJpeg(3000))).catch(
+			(e: unknown) => e
+		);
+		expect(stopped).toMatchObject({ code: 'job-failed', message: expect.stringContaining('Resume') });
+		const before = printer.commands.length;
+		const jobId = printer.commands.filter((c) => c.method === 'job_info').at(-1)!.params as number[];
+
+		// The person loaded paper and pressed Resume: the printer carries on.
+		states.push('printing', 'finished');
+		const seen: (string | null)[] = [];
+		const followed = client.followJob(jobId[0], (p) => {
+			if (p.phase === 'printing') seen.push(p.jobState);
+		});
+		await expect(after(5 * TIMING.pollIntervalMs, followed)).resolves.toMatchObject({ jobId: jobId[0], jobState: 'finished' });
+		expect(seen.at(-1)).toBe('finished');
+		const sinceFollow = printer.commands.slice(before).map((c) => c.method);
+		expect(new Set(sinceFollow)).toEqual(new Set(['job_info', 'mixed_status']));
+	});
+
+	it('refuses to follow a job while printing, or without a job id', async () => {
+		const { client } = connect({ jobStates: ['printing'] });
+		const job = client.print(fakeJpeg(3000));
+		job.catch(() => {});
+		await vi.advanceTimersByTimeAsync(10);
+		await expect(client.followJob(1)).rejects.toMatchObject({ code: 'busy' });
+		await expect(client.followJob(-1 as number)).rejects.toMatchObject({ code: 'forbidden' });
+	});
+
+	it('refuses Cancel and Resume once it has seen the job end, sending nothing', async () => {
+		const { printer, client } = connect({
+			methods: { cancel_job: () => ['OK'], resume_printer: () => ['OK'] }
+		});
+		const result = await after(5 * TIMING.pollIntervalMs, client.print(fakeJpeg(3000)));
+		const sent = printer.frames.length;
+		await expect(client.writeSetting('cancel_job', result.jobId)).rejects.toMatchObject({ code: 'forbidden' });
+		await expect(client.writeSetting('resume_printer', null)).rejects.toMatchObject({ code: 'forbidden' });
+		expect(printer.frames).toHaveLength(sent);
+	});
+
+	it('still lets the person cancel a job it stopped waiting on (not ended)', async () => {
+		const { printer, client } = connect({ jobStates: ['printing'], methods: { cancel_job: () => ['OK'] } });
+		const error = await after(TIMING.jobTimeoutMs + 5000, client.print(fakeJpeg(3000))).catch((e: unknown) => e);
+		expect(error).toMatchObject({ code: 'job-failed' });
+		await after(5, client.writeSetting('cancel_job', 1));
+		expect(methods(printer)).toContain('cancel_job');
+	});
+
+	it('gives up after the job timeout on a job stuck outside pending, cancelling nothing', async () => {
+		const { printer, client } = connect({ jobStates: ['printing'] });
+		await expect(after(TIMING.jobTimeoutMs + 5000, client.print(fakeJpeg(3000)))).rejects.toMatchObject({
+			code: 'job-failed',
+			message: expect.stringContaining('printing')
+		});
 		expect(new Set(methods(printer))).toEqual(new Set(['mixed_status', 'print_job', 'job_info']));
 	});
 
@@ -437,6 +596,20 @@ describe('print job', () => {
 	});
 });
 
+describe('isEndedJobState', () => {
+	it.each(['finished', 'canceled', 'cancelled', 'aborted', 'Finished'])('"%s" has ended', (state) => {
+		expect(isEndedJobState(state)).toBe(true);
+	});
+
+	// "error" states stop the app's wait, but the printer may still hold the job for Resume.
+	it.each(['pending', 'printing', 'downloading', 'error', 'paper_error', null, undefined])(
+		'"%s" has not',
+		(state) => {
+			expect(isEndedJobState(state)).toBe(false);
+		}
+	);
+});
+
 describe('allowlist', () => {
 	it('allows the four core commands with their verified parameters', () => {
 		expect(() => assertAllowedCommand('get_prop', ['device_info'])).not.toThrow();
@@ -454,16 +627,26 @@ describe('allowlist', () => {
 		);
 	});
 
-	it('allows the one verified action, clean ["mint"]', () => {
+	it('allows the verified actions, each with exactly its own parameters', () => {
 		expect(() => assertAllowedCommand('clean', ['mint'])).not.toThrow();
+		expect(() => assertAllowedCommand('clean_data', { delay_times: 20 })).not.toThrow();
+		expect(() => assertAllowedCommand('cancel_job', [7])).not.toThrow();
+		expect(() => assertAllowedCommand('cancel_job', [0])).not.toThrow();
+		expect(() => assertAllowedCommand('resume_printer', {})).not.toThrow();
 	});
 
 	it.each<[string, unknown]>([
-		['cancel_job', [1]],
-		['resume_printer', {}],
 		['resume_printer', []],
+		['resume_printer', { now: true }],
+		['cancel_job', ['7']],
+		['cancel_job', [7, 8]],
+		['cancel_job', [-1]],
+		['cancel_job', 7],
+		['clean_data', { delay_times: -1 }],
+		['clean_data', {}],
+		['clean', ['other']],
+		['clean', []],
 		['confirm_job', [1]],
-		['clean_data', { delay_times: 20 }],
 		['clean_eng', {}],
 		['upgrade-firmware', {}],
 		['ota-info', {}],
@@ -523,24 +706,41 @@ describe('allowlist', () => {
 });
 
 describe('settings registry enforcement', () => {
-	it.each([
-		['cancel_job', 1],
-		['resume_printer', null],
-		['confirm_job', 1],
-		['clean_data', null]
-	])('refuses to write unverified "%s" without touching the transport', async (id, value) => {
+	it.each([['confirm_job', 1]])('refuses to write unverified "%s" without touching the transport', async (id, value) => {
 		const { printer, client } = connect();
 		await expect(client.writeSetting(id, value)).rejects.toMatchObject({ code: 'unverified' });
 		await vi.advanceTimersByTimeAsync(100);
 		expect(printer.frames).toHaveLength(0);
 	});
 
-	it('starts a cleaning only after mixed_status says idle, in one turn on the wire', async () => {
-		const { printer, client } = connect({ methods: { clean: () => ({ job_id: 22 }) } });
+	it('starts a cleaning only after mixed_status says idle, then resets the reminder', async () => {
+		const { printer, client } = connect({
+			methods: { clean: () => ({ job_id: 22 }), clean_data: () => ['OK'] }
+		});
 		expect(await after(5, client.writeSetting('clean', null))).toEqual({ job_id: 22 });
 		expect(printer.frames.map(ascii)).toEqual([
 			'cmd json\n{"method":"mixed_status","params":{},"id":1}',
-			'cmd json\n{"method":"clean","params":["mint"],"id":2}'
+			'cmd json\n{"method":"clean","params":["mint"],"id":2}',
+			// The official app's order: "set cleaning count" right after the cleaning starts.
+			'cmd json\n{"method":"clean_data","params":{"delay_times":20},"id":3}'
+		]);
+	});
+
+	it('keeps a started cleaning a success when the reminder reset gets no answer', async () => {
+		const { printer, client } = connect({
+			methods: { clean: () => ({ job_id: 22 }) },
+			silentMethods: ['clean_data']
+		});
+		const result = client.writeSetting('clean', null);
+		expect(await after(TIMING.rpcMs + 1000, result)).toEqual({ job_id: 22 });
+		expect(methods(printer)).toEqual(['mixed_status', 'clean', 'clean_data']);
+	});
+
+	it('resets the cleaning reminder on its own, with the official parameters', async () => {
+		const { printer, client } = connect({ methods: { clean_data: () => ['OK'] } });
+		await after(5, client.writeSetting('clean_data', null));
+		expect(printer.frames.map(ascii)).toEqual([
+			'cmd json\n{"method":"clean_data","params":{"delay_times":20},"id":1}'
 		]);
 	});
 
@@ -606,16 +806,11 @@ describe('settings registry enforcement', () => {
 		expect(printer.frames).toHaveLength(1);
 	});
 
-	it('needs nothing but the status flip to enable a real entry (cancel / resume)', async () => {
-		const flipped = SETTINGS.map((entry) =>
-			entry.id === 'cancel_job' || entry.id === 'resume_printer'
-				? { ...entry, status: 'verified' as const }
-				: entry
-		);
+	it('sends the job controls, cancel and resume, with the official shapes', async () => {
 		const printer = new FakePrinter({
 			methods: { cancel_job: () => ['OK'], resume_printer: () => ['OK'] }
 		});
-		const client = new PrinterClient(printer, { firstId: 1, settings: flipped });
+		const client = new PrinterClient(printer, { firstId: 1, settings: SETTINGS });
 
 		await after(5, client.writeSetting('cancel_job', 7));
 		await after(5, client.writeSetting('resume_printer', null));
@@ -627,11 +822,20 @@ describe('settings registry enforcement', () => {
 		// The transport's denylist lets these through too, so the flip really is all it takes.
 		for (const frame of printer.frames) expect(() => assertSafeFrame(frame)).not.toThrow();
 
-		// Everything else in that registry is still unverified and still blocked.
-		await expect(client.writeSetting('clean_data', null)).rejects.toMatchObject({ code: 'unverified' });
+		// The documented-only entry is still unverified and still blocked.
 		await expect(client.writeSetting('confirm_job', 7)).rejects.toMatchObject({ code: 'unverified' });
 		expect(printer.frames).toHaveLength(2);
 	});
+
+	it.each([null, -1, 1.5, '7', true, 2 ** 32])(
+		'refuses to cancel without a real job id (%s), before anything is sent',
+		async (value) => {
+			const { printer, client } = connect();
+			await expect(client.writeSetting('cancel_job', value)).rejects.toMatchObject({ code: 'forbidden' });
+			await vi.advanceTimersByTimeAsync(100);
+			expect(printer.frames).toHaveLength(0);
+		}
+	);
 
 	it.each([
 		'upgrade-firmware',

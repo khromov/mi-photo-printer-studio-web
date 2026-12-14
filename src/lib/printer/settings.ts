@@ -4,8 +4,8 @@
  * The registry drives the UI, and the protocol layer enforces it:
  *
  *   - a row is only read or written if its `status` is 'verified'
- *   - an 'unverified' row is rendered disabled, labelled "not yet verified on the 1S", and
- *     `PrinterClient.writeSetting` throws for it before anything reaches the transport
+ *   - `PrinterClient.writeSetting` throws for an 'unverified' row before anything reaches the
+ *     transport. Keep such rows `hidden`: the UI does not say what is tested (a test checks)
  *
  * TO ENABLE AN ENTRY LATER: once its exact call is confirmed on a real 1S, correct the
  * `write` (and `read`) definition if the confirmed call differs, then change its `status` to
@@ -77,6 +77,21 @@ export interface SettingEntry {
 	 * and the UI keeps the control locked otherwise. The official app has the same rule.
 	 */
 	needsIdle?: boolean;
+	/**
+	 * For an action on one print job (cancel): the value is that job's id (`isJobId`, the same
+	 * rule as for printing), and anything else is refused before it is sent.
+	 */
+	needsJob?: boolean;
+	/**
+	 * A control for the current print job (cancel, resume): refused once the client has seen
+	 * that job end, even if it was pressed just before.
+	 */
+	jobControl?: boolean;
+	/**
+	 * Another action the client sends right after this one succeeds, as the official app does
+	 * (after a cleaning starts, it resets the cleaning reminder). Its failure is only logged.
+	 */
+	followUp?: string;
 	/** How to show the value. Default: the value followed by `unit`. */
 	format?(value: SettingValue): string;
 	/** Set when the printer does not have this setting. The row shows this text, no control. */
@@ -169,9 +184,10 @@ export const SETTINGS: readonly SettingEntry[] = [
 	}),
 	info('battery-level', 'Battery', 'Status', MIXED_STATUS, { unit: '%' }),
 	// The official app recommends a cleaning every 20 prints and warns when this reaches 0. Seen
-	// on a 1S: 2 after 18 prints, down by one per print, and still 2 after a cleaning pass.
+	// on a 1S: 2 after 18 prints, down by one per print. A cleaning pass alone leaves it; the
+	// `clean_data` sent after it (below) sets it back to 20.
 	info('clean_remain', 'Prints until cleaning', 'Status', MIXED_STATUS, {
-		note: 'Counts down by one per print. The official app suggests cleaning at 0. A cleaning pass does not reset it.'
+		note: 'Counts down by one per print. The official app suggests cleaning at 0; a cleaning sets it back to 20.'
 	}),
 
 	// ---- Verified, read-only: device_status {} (the mixed_status fields plus time_left)
@@ -218,12 +234,16 @@ export const SETTINGS: readonly SettingEntry[] = [
 		write: { method: 'clean', params: () => ['mint'] },
 		status: 'verified',
 		needsIdle: true,
+		followUp: 'clean_data',
 		caution:
 			'This runs a print-head cleaning pass. Take the photo paper out first, then load only the orange calibration card, barcode facing down. Cleaning is done when the printer ejects the card.'
 	},
 
-	// ---- Unverified. Exact calls from the official 1S plugin, not yet confirmed on a real 1S.
-	// Nothing below is ever sent until its `status` is flipped to 'verified'.
+	// ---- The official 1S plugin's job controls, shown under a running (or stopped) print only.
+	// Checked against the printer's firmware (2.1.2_0015): `cancel_job [id]` cancels that job;
+	// `resume_printer {}` only sets the engine's "continue" flag and answers "OK". A job
+	// waiting for paper shows as `pending` (seen on a 1S: yellow light, print_time 0). The app
+	// never sends either on its own: only these buttons do.
 	{
 		id: 'cancel_job',
 		label: 'Cancel current print',
@@ -232,7 +252,9 @@ export const SETTINGS: readonly SettingEntry[] = [
 		placement: 'print-progress',
 		// The UI passes the current job id as value.
 		write: { method: 'cancel_job', params: (jobId) => [jobId] },
-		status: 'unverified'
+		needsJob: true,
+		jobControl: true,
+		status: 'verified'
 	},
 	{
 		id: 'resume_printer',
@@ -241,27 +263,35 @@ export const SETTINGS: readonly SettingEntry[] = [
 		kind: 'action',
 		placement: 'print-progress',
 		write: { method: 'resume_printer', params: () => ({}) },
-		status: 'unverified'
+		jobControl: true,
+		status: 'verified'
+	},
+
+	// ---- The official app's "set cleaning count": it sends this right after a cleaning starts
+	// and when a due cleaning is skipped. Firmware (2.1.2_0015): it sets /PrintCount/next_clean
+	// to the lifetime print total plus `delay_times`, so "Prints until cleaning" reads 20 again.
+	// Nothing physical happens. Sent after every cleaning (`followUp` above), or from here.
+	{
+		id: 'clean_data',
+		label: 'Reset cleaning reminder',
+		group: 'Maintenance',
+		kind: 'action',
+		write: { method: 'clean_data', params: () => ({ delay_times: 20 }) },
+		status: 'verified',
+		note: 'Sets "Prints until cleaning" back to 20 without cleaning. A cleaning does this on its own.'
 	},
 
 	// ---- Documented only: no UI, unverified, never sent.
 	{
-		// The official client has it; the print flow verified over USB works without it.
+		// The official app's print flow never sends it (only its developer page has a button).
+		// Firmware: it checks the printer got all of the job's data and answers "OK", or marks
+		// the job failed with "receive error". The printer starts printing without it.
 		id: 'confirm_job',
 		label: 'Confirm job',
 		group: 'Print job',
 		kind: 'action',
 		placement: 'hidden',
 		write: { method: 'confirm_job', params: (jobId) => [jobId] },
-		status: 'unverified'
-	},
-	{
-		id: 'clean_data',
-		label: 'clean_data',
-		group: 'Maintenance',
-		kind: 'action',
-		placement: 'hidden',
-		write: { method: 'clean_data', params: () => ({ delay_times: 20 }) },
 		status: 'unverified'
 	}
 	// Not listed: `clean_eng {}` from Hannto's generic SDK. It is not in the official 1S
@@ -306,6 +336,11 @@ export function parseSettingValues(
 	return values;
 }
 
+/** A print job id as the printer gives it: an unsigned 32-bit integer (0 included). */
+export function isJobId(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 function isValidValue(entry: SettingEntry, value: SettingValue): boolean {
 	switch (entry.kind) {
 		case 'toggle':
@@ -319,7 +354,7 @@ function isValidValue(entry: SettingEntry, value: SettingValue): boolean {
 				(!entry.range || (value >= entry.range.min && value <= entry.range.max))
 			);
 		case 'action':
-			return true;
+			return !entry.needsJob || isJobId(value);
 		case 'info':
 			return false;
 	}

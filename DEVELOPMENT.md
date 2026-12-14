@@ -122,7 +122,13 @@ Verified on real hardware with a Python script, ported in
   `"cmd data EXTLEN=<len+4>\n"` + job id as uint32 little-endian + chunk. After **each**
   packet wait for `cmd data EXTLEN=<same> OK`; stop on anything else.
 - `job_info [job_id]` every 2 s until `finished` / `canceled` / `aborted` (3 min timeout).
-  Out of paper reportedly shows as `pending`.
+  Out of paper shows as `pending` (seen on a 1S: yellow light, `print_time` 0, after a clean
+  transfer; `mixed_status` and `big_data` had said nothing beforehand). The printer then
+  waits for `resume_printer {}`, so time spent `pending` has its own budget of 15 minutes
+  (`maxPendingMs`) and does not count against the 3; an interval that began pending (a frozen
+  tab, say) counts as pending, and the 15 minutes apply only while the job still waits. When
+  either runs out the app stops waiting and, if the job was pending, says to load paper and
+  press Resume or Cancel.
 
 WebUSB specifics: `open()`, `selectConfiguration(1)` only if no configuration is active,
 `claimInterface(2)`. `transferIn` cannot time out or be cancelled, so one reader loop
@@ -137,7 +143,9 @@ Three layers, each tested:
 1. **Allowlist** (`protocol.ts`). The app sends only: `get_prop ["device_info"]`,
    `mixed_status {}`, `print_job` with `job_type: 0`, `cmd data` packets for the job it just
    created, `job_info [id]`, plus the calls of settings-registry entries marked `verified`
-   (today two more reads: `device_status {}` and `get_prop ["big_data"]`; nothing writes).
+   (today two more reads, `device_status {}` and `get_prop ["big_data"]`, and four actions
+   the person starts: `clean ["mint"]`, `clean_data {"delay_times":20}`, `cancel_job [id]`
+   and `resume_printer {}`).
 2. **Idle check.** Before every job `mixed_status` must say `category: "idle"` and
    `error: 0`, inside the same uninterrupted turn that creates the job.
 3. **Hard denylist** (`guard.ts`), applied by the USB transport to every outgoing frame
@@ -149,7 +157,16 @@ Three layers, each tested:
    `otp`), and any `job_type` other than 0 (`100` is a firmware upload).
 
 When something goes wrong the app stops and reports where. It never sends a cancel or a
-resume to "recover".
+resume on its own to "recover": those are the **Cancel** and **Resume** buttons under a
+print. They are there once the printer has the whole photo (the transfer holds the link until
+then), and still after the app stopped with the job on the printer (an error report, a
+timeout), until the printer reports the job finished, cancelled or aborted; only for a job
+printed on the current connection. Pressed on a stopped job, the app follows the job again
+(`followJob`: `job_info` only), so the panel shows it print or end. The client refuses either
+once it has seen the job end, even if pressed just before. A refusal of either (`-8201` in
+`event.rpt_err`, the printer could not read the command) is that button's answer alone and is
+shown under it; any other report that arrives meanwhile (a jam) is the job's error too. Every
+verified write goes out only with the parameters its entry produces.
 
 Over Bluetooth the same allowlist and idle check apply (one `PrinterClient` serves both links),
 and both Bluetooth transports have their own floor, which the bridge applies again:
@@ -227,7 +244,8 @@ The reverse engineering behind both is in private research notes, not in this re
 | The lock belongs to the RFCOMM link, not the External Accessory session | **verified live**, read-only: plaintext first, session stopped and started again (same or new id), then legacy: -8201; legacy first locks out plaintext the same way |
 | The two macOS quirks (first open fails after 10 s, one open per Chrome run) and the app's handling of them | **verified live**: retry, Disconnect notice, the next connect through the bridge, a reloaded page falling back to the bridge, direct again after quitting Chrome |
 | A refused bridge open right after Chrome's failed opens, retried | **verified live**: refused on every such attempt; one retry through a new session connected in two runs of three, hence up to three |
-| The direct route on a Mac in Edge, on older macOS, with a printer not added to Mi Home | not tried on hardware (legacy is the same for every 1S, and works on one not added to Mi Home through the bridge; on this route it is tested against the fake printer) |
+| The direct route on a Mac with a printer not added to Mi Home | **verified live** in Chrome 159 (2026-12-14): connected, status, and a whole photo sent (289 frames in 72.4 s, no resends); the job then waited for paper (`pending`) |
+| The direct route on a Mac in Edge, on older macOS | not tried on hardware (tested against the fake printer) |
 | Web Serial in Firefox on macOS | **cannot work**: it opens the system's tty for the printer, which passes no bytes (below) |
 | Web Serial on Windows / Linux, the bridge on Windows / Linux | not tried |
 
@@ -485,7 +503,9 @@ order, in up to three stacks of similar height on a CSS grid that wraps to two o
 narrower screens. (It used CSS multi-column before, which Firefox balanced wrongly, letting the
 last column spill out of the panel.) Each entry has a `status`:
 
-- `verified`: confirmed on a real 1S. All of these are reads except the cleaning:
+- `verified`: confirmed on a real 1S, or (the last three actions) taken from the official
+  plugin and checked against the printer's firmware. All of these are reads except the
+  actions:
 
   | Rows | Call |
   | --- | --- |
@@ -494,6 +514,9 @@ last column spill out of the panel.) Each entry has a `status`:
   | `time_left` (raw; likely ms until auto power-off) | `device_status {}` |
   | Twelve lifetime counters (printed, finished, cancelled, paper jam, …) | `get_prop ["big_data"]` |
   | Clean print head (Advanced panel) | `clean ["mint"]` |
+  | Reset cleaning reminder (Advanced panel; also sent after every cleaning) | `clean_data {"delay_times": 20}` |
+  | Cancel current print (under a print) | `cancel_job [job_id]` |
+  | Resume after paper/error (under a print) | `resume_printer {}` |
 
   **Clean print head** is the official app's "Print head cleaning". It asks for confirmation
   with the official steps (photo paper out, only the orange calibration card in, barcode
@@ -501,17 +524,31 @@ last column spill out of the panel.) Each entry has a `status`:
   (`needsIdle`): the button stays locked otherwise, and the client asks `mixed_status` in the
   same turn on the wire before sending it, as it does before a print. While it runs, the
   printer panel shows **Cleaning**. Confirmed over Bluetooth on the Mac's direct route.
+  Right after it starts, the client sends `clean_data` (the registry's `followUp`), as the
+  official app does; a failure there is only logged.
 
-- `unverified`: the exact call is known from the official 1S plugin but **not confirmed over
-  USB**. The control is shown disabled, labelled "not yet verified on the 1S", and the
-  protocol layer throws before anything is sent.
+  **Reset cleaning reminder** is the official app's "set cleaning count", which it sends
+  right after a cleaning starts and when a due cleaning is skipped. In the firmware it sets
+  `/PrintCount/next_clean` to the lifetime print total plus `delay_times`, so "Prints until
+  cleaning" reads 20 again; nothing physical happens.
+
+  **Cancel** and **Resume** sit under a print (see Safety rules). In the firmware,
+  `cancel_job [id]` cancels that job, and `resume_printer {}` only sets the engine's
+  "continue" flag (`/PrinterEngStatus/PrintingStatus/Continue`) and answers `OK`. Cancel
+  refuses anything but a job id (`needsJob`, the same rule as for printing: an unsigned 32-bit
+  integer). A cancelled job is reported as "The print was cancelled."
+
+- `unverified`: the exact call is known from the official 1S plugin but not confirmed. The
+  protocol layer throws before anything is sent. Only one entry is left, with no UI (the UI
+  does not say what is tested; an unverified entry must stay `hidden`, which a test checks):
 
   | Entry | Call | Where |
   | --- | --- | --- |
-  | Cancel current print | `cancel_job [job_id]` | print progress |
-  | Resume after paper/error | `resume_printer {}` | print progress |
   | Confirm job | `confirm_job [job_id]` | no UI, documented only |
-  | `clean_data` | `clean_data {"delay_times": 20}` (the official client logs it as setting the cleaning count; it probably resets `clean_remain`) | no UI, documented only |
+
+  The official app's print flow never sends `confirm_job`; only its developer page has a
+  button for it. In the firmware it checks that the printer got all of the job's data and
+  answers `OK`, or marks the job failed with `receive error`. Printers print without it.
 
 - **Auto power-off is not available on the 1S** (`get_prop ["off_interval"]` answers `{}` and
   the official 1S client has no such method). The row says so; nothing is read or sent.
@@ -520,12 +557,9 @@ last column spill out of the panel.) Each entry has a `status`:
 the real call differs, then change `status: 'unverified'` to `status: 'verified'` on that
 entry. That one line is the switch; the UI control, the allowlist and the transport follow.
 
-The verified print flow does not send `confirm_job`, so this app does not either.
-
 This replaces the original blanket rule "never send `auto-off-interval`, `cancel_job`,
-`resume_printer`": cancel and resume are still never sent, but now because their entries are
-`unverified`. Firmware, OTA, reset and service commands stay refused by the denylist
-regardless of the registry.
+`resume_printer`": cancel and resume are sent only when the person presses them. Firmware,
+OTA, reset and service commands stay refused by the denylist regardless of the registry.
 
 Printer error codes (`-7101` out of paper, `-7104` paper jam, `-7310` battery critical, …) are
 translated in [`error-codes.ts`](src/lib/printer/error-codes.ts).
@@ -601,10 +635,11 @@ photos and no device identifiers.
   (Chromium only), its fallbacks (no iAP2, a port that will not open, a refusal, no answer, the
   chooser closed), the once-per-run handling, the bridge retry, and which address is
   remembered (a refused one never; a working one replaces a stale one).
-- **Not yet tested on hardware:** every `unverified` settings entry (cancel, resume,
-  `clean_data`),
+- **Not yet tested on hardware:** Cancel, Resume and Reset cleaning reminder (switched on
+  from the official plugin's calls and the firmware's handlers; the cleaning's `clean_data`
+  follow-up likewise), the unverified `confirm_job`,
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
   flow over Web Serial on Windows and Linux, the -8201 trigger for the legacy reconnect (on a printer not added to
   Mi Home; the reconnect itself was checked through the bridge), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
-  On a Mac: the iAP2 route in Edge, on macOS before 27, and with a printer not added to Mi Home
-  (the test printer is added; legacy, which the route uses, works on every 1S elsewhere).
+  On a Mac: the iAP2 route in Edge and on macOS before 27. (With a printer not added to Mi Home
+  it connected and took a whole photo on 2026-12-14; that job then waited for paper.)

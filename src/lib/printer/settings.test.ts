@@ -132,9 +132,13 @@ describe('settings registry', () => {
 
 	it('reads only with the four calls verified on the 1S', () => {
 		const verified = SETTINGS.filter((entry) => entry.status === 'verified');
-		// Every verified entry is a read, except the one verified action: the cleaning.
+		// Every verified entry is a read, except the actions: cleaning, the job controls and the
+		// cleaning reminder reset.
 		expect(verified.filter((entry) => entry.kind !== 'info').map((entry) => entry.id)).toEqual([
-			'clean'
+			'clean',
+			'cancel_job',
+			'resume_printer',
+			'clean_data'
 		]);
 		const reads = new Set(verified.flatMap((entry) => (entry.read ? [commandKey(entry.read)] : [])));
 		expect(reads).toEqual(
@@ -154,16 +158,37 @@ describe('settings registry', () => {
 		expect(getSetting('auto-off-interval')).toBeUndefined();
 	});
 
-	it('carries the official 1S calls as unverified entries with their exact parameters', () => {
+	it('offers the official job controls under a print, with their exact parameters', () => {
 		const cancel = getSetting('cancel_job')!;
-		expect(cancel).toMatchObject({ kind: 'action', status: 'unverified', placement: 'print-progress' });
+		expect(cancel).toMatchObject({
+			kind: 'action',
+			status: 'verified',
+			placement: 'print-progress',
+			needsJob: true
+		});
 		expect(cancel.write?.method).toBe('cancel_job');
 		expect(cancel.write?.params(7)).toEqual([7]);
+		expect(isSettingEnabled(cancel)).toBe(true);
+		// Only a real job id goes out: the same rule as for printing, 0 included.
+		expect(() => assertWritable(cancel, cancel.id, 7)).not.toThrow();
+		expect(() => assertWritable(cancel, cancel.id, 0)).not.toThrow();
+		for (const bad of [null, -3, 2.5, '7', false, 2 ** 32]) {
+			expect(() => assertWritable(cancel, cancel.id, bad)).toThrowError(
+				expect.objectContaining({ code: 'forbidden' })
+			);
+		}
 
 		const resume = getSetting('resume_printer')!;
-		expect(resume).toMatchObject({ kind: 'action', status: 'unverified', placement: 'print-progress' });
+		expect(resume).toMatchObject({ kind: 'action', status: 'verified', placement: 'print-progress' });
 		expect(resume.write?.method).toBe('resume_printer');
 		expect(resume.write?.params(null)).toEqual({}); // {} on the 1S, not []
+		expect(() => assertWritable(resume, resume.id, null)).not.toThrow();
+	});
+
+	it('keeps only documented-only entries unverified, none of them in the UI', () => {
+		const unverified = SETTINGS.filter((entry) => entry.status !== 'verified');
+		expect(unverified.map((entry) => entry.id)).toEqual(['confirm_job']);
+		for (const entry of unverified) expect(entry.placement).toBe('hidden');
 	});
 
 	it('offers the print-head cleaning verified on a 1S, only while idle and after a caution', () => {
@@ -175,29 +200,39 @@ describe('settings registry', () => {
 		// The official steps: photo paper out, only the orange card in, barcode down.
 		expect(clean.caution).toMatch(/Take the photo paper out first/);
 		expect(clean.caution).toMatch(/only the orange calibration card, barcode facing down/);
+		// Then the official app's "set cleaning count", which resets the reminder.
+		expect(clean.followUp).toBe('clean_data');
 	});
 
-	it('documents confirm_job and clean_data without giving them any UI', () => {
+	it('offers the cleaning reminder reset under Maintenance, with the official parameters', () => {
+		const cleanData = getSetting('clean_data')!;
+		expect(cleanData).toMatchObject({ kind: 'action', status: 'verified', group: 'Maintenance' });
+		expect(cleanData.placement ?? 'settings').toBe('settings');
+		expect(cleanData.needsIdle).toBeUndefined();
+		expect(cleanData.write?.method).toBe('clean_data');
+		expect(cleanData.write?.params(null)).toEqual({ delay_times: 20 });
+		// Every follow-up names an enabled action.
+		for (const entry of SETTINGS) {
+			if (entry.followUp) expect(isSettingEnabled(getSetting(entry.followUp)!)).toBe(true);
+		}
+	});
+
+	it('documents confirm_job without giving it any UI', () => {
 		const confirm = getSetting('confirm_job')!;
 		expect(confirm).toMatchObject({ status: 'unverified', placement: 'hidden' });
 		expect(confirm.write?.params(7)).toEqual([7]);
-
-		const cleanData = getSetting('clean_data')!;
-		expect(cleanData).toMatchObject({ status: 'unverified', placement: 'hidden' });
-		expect(cleanData.write?.method).toBe('clean_data');
-		expect(cleanData.write?.params(null)).toEqual({ delay_times: 20 });
 
 		// clean_eng (generic SDK) is not in the official 1S client and not in the registry.
 		expect(SETTINGS.some((entry) => entry.write?.method === 'clean_eng')).toBe(false);
 	});
 
-	it('enables only the print-head cleaning today', () => {
-		expect(SETTINGS.filter(isSettingEnabled).map((entry) => entry.id)).toEqual(['clean']);
-		expect(
-			SETTINGS.filter((entry) => entry.write && entry.id !== 'clean').every(
-				(entry) => entry.status === 'unverified'
-			)
-		).toBe(true);
+	it('enables exactly the cleaning, the job controls and the reminder reset', () => {
+		expect(SETTINGS.filter(isSettingEnabled).map((entry) => entry.id)).toEqual([
+			'clean',
+			'cancel_job',
+			'resume_printer',
+			'clean_data'
+		]);
 	});
 
 	it('contains nothing from the firmware / OTA / reset family', () => {
@@ -215,8 +250,8 @@ describe('settings registry', () => {
 	});
 
 	it('gates writes on status, writability and value', () => {
-		const cancel = getSetting('cancel_job')!;
-		expect(() => assertWritable(cancel, cancel.id, 7)).toThrowError(
+		const confirm = getSetting('confirm_job')!;
+		expect(() => assertWritable(confirm, confirm.id, 7)).toThrowError(
 			expect.objectContaining({ code: 'unverified', message: expect.stringContaining(UNVERIFIED_LABEL) })
 		);
 		expect(() => assertWritable(getSetting('sku'), 'sku', 'x')).toThrowError(
@@ -227,8 +262,8 @@ describe('settings registry', () => {
 		);
 
 		// Flipping `status` is the one switch: the same entry, verified, passes the gate.
-		const flipped = { ...cancel, status: 'verified' as const };
-		expect(assertWritable(flipped, flipped.id, 7)).toBe(cancel.write);
+		const flipped = { ...confirm, status: 'verified' as const };
+		expect(assertWritable(flipped, flipped.id, 7)).toBe(confirm.write);
 
 		// Values are checked against a select's options.
 		const select = {

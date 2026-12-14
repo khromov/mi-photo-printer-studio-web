@@ -23,8 +23,14 @@ import { PrinterError, isPrinterError } from '../printer/errors';
 import { normalizeMac } from '../printer/hannto';
 import { Iap2Error } from '../printer/iap2-link';
 import { Iap2Transport, iap2WireFormat, type Iap2Step, type Iap2Timing } from '../printer/iap2-transport';
-import { PrinterClient, isReadyToPrint, type Timing, type WireFormat } from '../printer/protocol';
-import type { SettingValue, SettingValues } from '../printer/settings';
+import {
+	PrinterClient,
+	isEndedJobState,
+	isReadyToPrint,
+	type Timing,
+	type WireFormat
+} from '../printer/protocol';
+import { getSetting, type SettingValue, type SettingValues } from '../printer/settings';
 import type { Transport } from '../printer/transport';
 import type { DeviceInfo, MixedStatus, PrintProgress, WireLogEntry } from '../printer/types';
 import { BridgeSession } from '../printer/local-bridge';
@@ -302,6 +308,26 @@ export class Printer {
 
 	readonly connected = $derived(this.connection === 'connected');
 	readonly jobActive = $derived(ACTIVE.includes(this.job.phase));
+	/**
+	 * The job in the print panel is on the printer this connection talks to: set when a print
+	 * starts, cleared when the connection ends, so no control reaches a printer that never had it.
+	 */
+	#jobHere = $state(false);
+	/**
+	 * Offer Cancel and Resume: a job on this connection's printer, with its whole photo (the
+	 * transfer holds the link until then), that the printer has not reported as ended. Also
+	 * after the app stopped following it (an error report, a timeout).
+	 */
+	readonly jobControls = $derived.by(() => {
+		const job = this.job;
+		if (!this.#jobHere || !this.connected || job.jobId === undefined) return false;
+		if (isEndedJobState(job.jobState)) return false;
+		if (job.phase === 'printing') return true;
+		if (job.phase !== 'error') return false;
+		return (
+			job.failedIn === 'printing' || (job.totalChunks !== undefined && job.chunk === job.totalChunks)
+		);
+	});
 	/** `mixed_status` says idle with error 0. The protocol re-checks this before every job. */
 	readonly ready = $derived(this.connected && isReadyToPrint(this.status));
 
@@ -868,15 +894,12 @@ export class Printer {
 	async print(prepare: () => Promise<Uint8Array>): Promise<void> {
 		const client = this.#client;
 		if (!client || this.jobActive) return;
+		// A failed cancel / resume belongs to the previous job.
+		if (this.settingError && getSetting(this.settingError.id)?.jobControl) this.settingError = null;
 
 		const startedAt = Date.now();
-		let view: JobView = { phase: 'preparing', startedAt, phaseSince: startedAt };
-		const update = (patch: Partial<JobView>) => {
-			const phaseChanged = patch.phase !== undefined && patch.phase !== view.phase;
-			view = { ...view, ...patch, phaseSince: phaseChanged ? Date.now() : view.phaseSince };
-			this.job = view;
-		};
-		this.job = view;
+		const { update, phase } = this.#trackJob({ phase: 'preparing', startedAt, phaseSince: startedAt });
+		this.#jobHere = true;
 
 		try {
 			const jpeg = await prepare();
@@ -891,10 +914,55 @@ export class Printer {
 		} catch (error) {
 			update({
 				phase: 'error',
-				failedIn: view.phase,
+				failedIn: phase(),
 				message: describe(error),
 				endedAt: Date.now()
 			});
+			void this.refresh();
+		}
+	}
+
+	/**
+	 * Show `initial` in the print panel and return how to update it: `update` merges a patch
+	 * (restarting the phase clock when the phase changes), `phase` reads the current one.
+	 */
+	#trackJob(initial: JobView): { update: (patch: Partial<JobView>) => void; phase: () => JobPhase } {
+		let view = initial;
+		this.job = view;
+		return {
+			update: (patch) => {
+				const phaseChanged = patch.phase !== undefined && patch.phase !== view.phase;
+				view = { ...view, ...patch, phaseSince: phaseChanged ? Date.now() : view.phaseSince };
+				this.job = view;
+			},
+			phase: () => view.phase
+		};
+	}
+
+	/**
+	 * Follow a stopped job again (the person just pressed Cancel or Resume on it), so the panel
+	 * shows what the printer does with it: printing and finished, or cancelled.
+	 */
+	async #follow(client: PrinterClient, jobId: number): Promise<void> {
+		const { update } = this.#trackJob({
+			...this.job,
+			phase: 'printing',
+			phaseSince: Date.now(),
+			jobState: null,
+			failedIn: undefined,
+			message: undefined,
+			endedAt: undefined
+		});
+		try {
+			const result = await client.followJob(jobId, (progress) => update(fromProgress(progress)));
+			if (result.status && client === this.#client) {
+				this.status = result.status;
+				this.settings = client.settingValues();
+			}
+			update({ phase: 'finished', endedAt: Date.now() });
+			void this.refresh(true);
+		} catch (error) {
+			update({ phase: 'error', failedIn: 'printing', message: describe(error), endedAt: Date.now() });
 			void this.refresh();
 		}
 	}
@@ -913,13 +981,23 @@ export class Printer {
 		if (!client || this.settingBusy) return;
 		this.settingBusy = id;
 		this.settingError = null;
+		let sent = false;
 		try {
 			await client.writeSetting(id, value);
+			sent = true;
 		} catch (error) {
-			this.settingError = { id, message: describe(error) };
+			// Not if the connection went meanwhile: that cleared it, and this one is stale.
+			if (client === this.#client) this.settingError = { id, message: describe(error) };
 		} finally {
 			if (client === this.#client) this.settings = client.settingValues();
 			this.settingBusy = null;
+		}
+		if (!sent || client !== this.#client) return;
+		const { jobId } = this.job;
+		if (getSetting(id)?.jobControl && this.job.phase === 'error' && this.jobControls && jobId !== undefined) {
+			void this.#follow(client, jobId);
+		} else {
+			void this.refresh(true); // an action can move what the panel shows ("Prints until cleaning")
 		}
 	}
 
@@ -1083,6 +1161,7 @@ export class Printer {
 		this.status = null;
 		this.settings = {};
 		this.settingError = null;
+		this.#jobHere = false;
 		this.#messageFromPoll = false;
 		if (message) this.message = message;
 	}
