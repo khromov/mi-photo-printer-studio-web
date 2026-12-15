@@ -224,12 +224,24 @@ function describe(error: unknown): string {
 }
 
 /**
- * The printer refused a legacy request (-8201) or its answer did not decrypt: on a link whose
- * probe the printer refused, that means the address keying it is wrong. (An answer that
- * decrypted, whatever its shape, proves the key.)
+ * Whether a failed legacy attempt, on a link after the printer refused the plaintext probe, puts
+ * the address keying it in question (so the field to correct it is shown). `typed`: the address
+ * was typed or remembered, not named by the printer itself.
+ *
+ *   yes   the printer refused it (-8201), its answer did not decrypt, or it stayed silent
+ *   no    the link itself failed (the port did not open, a write failed: `transport`), or the
+ *         printer answered under the key (an answer that decrypted, whatever its shape, or an
+ *         error other than -8201): the address is right, whatever went wrong
+ *   else  (a dropped link, say) only an address the user gave: one the printer named would
+ *         send them hunting for nothing, and the next press reads it again
  */
-function isAddressRefusal(error: unknown): boolean {
-	return isNotActivatedRefusal(error) || error instanceof UnreadableReplyError;
+function questionsAddress(error: unknown, typed: boolean): boolean {
+	if (isNotActivatedRefusal(error) || error instanceof UnreadableReplyError) return true;
+	if (isPrinterError(error, 'transport') || isPrinterError(error, 'unexpected-reply') || isPrinterError(error, 'rpc')) {
+		return false;
+	}
+	if (isPrinterError(error, 'timeout')) return true;
+	return typed;
 }
 
 function describeConnectFailure(error: unknown, link: Link): string {
@@ -569,14 +581,13 @@ export class Printer {
 					this.message = ADDRESS_NEEDED;
 					return;
 				}
-				// Not added to Mi Home, and the legacy link with the address failed: show the field, so the
-				// address can be corrected. A typed or remembered address, unless the port never opened
-				// (nothing was sent with it); the printer refusing it is not the only sign of a wrong one.
-				// The address the printer named itself, only if the printer refused it: otherwise an empty
-				// field would send the user hunting for nothing, and the next press reads it again.
+				// Not added to Mi Home, and the legacy link with the address failed: show the field if that
+				// puts the address in question, so it can be corrected (`questionsAddress`). For the address
+				// the printer named, also hide a field left from an earlier attempt: nothing typed to keep.
 				if (seen.refused) {
-					if (mac === null) this.addressNeeded = isAddressRefusal(error);
-					else if (!isPrinterError(error, 'transport')) this.addressNeeded = true;
+					const questioned = questionsAddress(error, mac !== null);
+					if (mac === null) this.addressNeeded = questioned;
+					else if (questioned) this.addressNeeded = true;
 				}
 				// The browser cannot tell us which device a port belongs to, so the port may be the
 				// wrong one (another paired device). Forget it, so the next try shows the list,

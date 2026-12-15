@@ -1362,6 +1362,26 @@ describe("the serial route, no address known: the printer's own, from its access
 		expect(iap2.readAddress).not.toHaveBeenCalled();
 	});
 
+	it('a remembered address the printer answered under (a reply of an unknown shape): proven, so no field', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		serialLinks({ status: [] as unknown as FakePrinterOptions['status'] });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toMatch(/mixed_status came back in an unknown shape/);
+		expect(current.addressNeeded).toBe(false);
+	});
+
+	it('the address the printer named, then silence on the legacy link: the field, as a way out', async () => {
+		current = phone();
+		serialLinks({ silentMethods: ['mixed_status'] });
+		accessoryNames();
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toMatch(/did not answer over Bluetooth/);
+		expect(current.addressNeeded).toBe(true);
+	});
+
 	it('a typed address the port could not even be reopened for: the field stays as it was', async () => {
 		current = printerOn();
 		current.bridgeSupported = false;
