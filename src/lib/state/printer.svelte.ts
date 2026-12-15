@@ -213,6 +213,8 @@ interface ProbeOutcome {
 	printer: boolean;
 	/** It refused plaintext: not added to Mi Home, so the legacy path and its address. */
 	refused: boolean;
+	/** After the probe, a legacy link was opened with an address: its own requests decided. */
+	legacy: boolean;
 }
 
 function describe(error: unknown): string {
@@ -551,7 +553,7 @@ export class Printer {
 			this.connection = 'connecting';
 			this.link = 'bluetooth';
 			/** What the probe found out on this port, should the connection fail after it. */
-			const seen: ProbeOutcome = { printer: false, refused: false };
+			const seen: ProbeOutcome = { printer: false, refused: false, legacy: false };
 			try {
 				// Legacy after a failed probe needs a fresh link: the same port, opened again.
 				const open = (fresh: boolean, address: string | null) =>
@@ -588,6 +590,12 @@ export class Printer {
 					const questioned = questionsAddress(error, mac !== null);
 					if (mac === null) this.addressNeeded = questioned;
 					else if (questioned) this.addressNeeded = true;
+				} else if (seen.legacy && (isNotActivatedRefusal(error) || error instanceof UnreadableReplyError)) {
+					// The probe failed some other way (silence, say), and then the printer refused the
+					// legacy key or answered in a way it did not decrypt: the address is wrong, and it is
+					// the printer that said so.
+					seen.printer = true;
+					this.addressNeeded = true;
 				}
 				// The browser cannot tell us which device a port belongs to, so the port may be the
 				// wrong one (another paired device). Forget it, so the next try shows the list,
@@ -1101,7 +1109,7 @@ export class Printer {
 		open: (fresh: boolean, address: string | null) => Promise<Transport>,
 		mac: string | null,
 		plaintext: boolean,
-		seen: ProbeOutcome = { printer: false, refused: false },
+		seen: ProbeOutcome = { printer: false, refused: false, legacy: false },
 		findAddress?: () => Promise<string | null>
 	): Promise<{ path: BluetoothPath; address: string | null }> {
 		if (!plaintext && !mac) throw new AddressNeeded();
@@ -1125,6 +1133,7 @@ export class Printer {
 			// #attach closed the probe's link before passing that on.
 			fresh = true;
 		}
+		seen.legacy = true;
 		await this.#attach(await open(fresh, address), legacyWireFormat(address as string));
 		this.bluetoothPath = 'legacy';
 		return { path: 'legacy', address };

@@ -335,7 +335,9 @@ route is legacy from the start, below), one link per path and one wire per link
    no when the link itself failed (the port did not reopen, a write failed) or the printer
    answered under the key (a decrypted reply of any shape, an error other than -8201); anything
    else (a dropped link) only for a typed or remembered address, as an address the printer
-   named is read again on the next press. A failed
+   named is read again on the next press. After a probe that failed some other way (no
+   answer), a legacy attempt the printer refuses (-8201, or an answer that does not decrypt)
+   brings up the field too, and counts as the printer having answered. A failed
    open there costs up to about 8 s (no iAP2 detect or SYN).
 5. If that does not work either (no such port, iAP2 failing, no address named): the app asks
    for the address. The field only appears then; on a phone with a collapsed "Where do I find

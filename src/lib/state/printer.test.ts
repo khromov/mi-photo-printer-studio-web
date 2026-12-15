@@ -1362,6 +1362,23 @@ describe("the serial route, no address known: the printer's own, from its access
 		expect(iap2.readAddress).not.toHaveBeenCalled();
 	});
 
+	it('a remembered wrong address after a probe that got no answer: the printer refuses the key, so the field', async () => {
+		current = printerOn({ address: OTHER_MAC });
+		current.bridgeSupported = false;
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		const links = serialLinks({ silentToPlaintext: true });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		// The probe went unanswered, then legacy with the remembered address was refused (-8201).
+		expect(links.map(encryptions)).toEqual([[ENCRYPTION.none], [ENCRYPTION.legacyRc4]]);
+		expect(current.message).toMatch(/-8201/);
+		expect(current.addressNeeded).toBe(true);
+		// It was the printer that refused: its port stays allowed, and no "pick the printer" advice.
+		expect(port.forget).not.toHaveBeenCalled();
+		expect(current.message).not.toMatch(/picked the printer in the list/);
+	});
+
 	it('a remembered address the printer answered under (a reply of an unknown shape): proven, so no field', async () => {
 		current = printerOn();
 		current.bridgeSupported = false;
