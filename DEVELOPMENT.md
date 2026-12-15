@@ -339,8 +339,10 @@ route is legacy from the start, below), one link per path and one wire per link
    for the address. The field only appears then; on a phone with a collapsed "Where do I find
    it?" (Settings → Connected devices → the printer; the address ends like the printer's name,
    `…1S-B146` → `…:B1:46`), on a computer with the note that connecting once by USB fills it
-   in. The port is kept, so the next press skips the chooser (and probes again, then
-   reconnects for legacy).
+   in. A letter O in what is typed is read as the digit 0 (copying text off the screen, as
+   Android's text selection does, can turn one into the other; O never occurs in an address).
+   The port is kept, so the next press skips the chooser (and probes again, then reconnects for
+   legacy).
    Anything else (no reply within 5 s, say) is a port that did not work, as before: bridge
    fallback where there is one.
 

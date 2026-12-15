@@ -140,9 +140,18 @@ const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 
 const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
 
+/**
+ * The address typed into the field, normalised ("AA:BB:CC:DD:EE:FF"), or null if it is not one.
+ * The letter O counts as the digit 0: it never occurs in an address, and copying text off the
+ * screen (Android's text selection) can turn a 0 into an O.
+ */
+export function addressFromInput(text: string): string | null {
+	return normalizeMac(text.replace(/o/gi, '0'));
+}
+
 /** The address field holds something that is not an address. */
 export const INVALID_ADDRESS =
-	"That doesn't look like a Bluetooth address. It's six pairs of the digits 0–9 and the letters A–F, like 12:34:56:78:9A:BC (the digit 0, never the letter O).";
+	"That doesn't look like a Bluetooth address. It's six pairs of the digits 0–9 and the letters A–F, like 12:34:56:78:9A:BC.";
 
 /** While the serial route reads the address of a printer not added to Mi Home from the printer. */
 const ADDRESS_STEP = "Getting the printer's Bluetooth address from it…";
@@ -503,12 +512,14 @@ export class Printer {
 		let accessory: Extract<AccessoryOutcome, { kind: 'failed' }> | null = null;
 		if (this.directBluetooth) {
 			// Only the legacy path needs it, and only for a printer not added to Mi Home.
-			const mac = normalizeMac(this.bluetoothMac);
+			const mac = addressFromInput(this.bluetoothMac);
 			if (this.addressNeeded && mac === null && this.bluetoothMac.trim() !== '') {
 				// Typed into the field, but not an address: say so rather than go on without it.
 				this.message = INVALID_ADDRESS;
 				return;
 			}
+			// Show the address as it is used (an O typed for a 0 corrected, the format tidied).
+			if (mac !== null) this.bluetoothMac = mac;
 			let port: SerialPortLike;
 			try {
 				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());

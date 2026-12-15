@@ -55,7 +55,7 @@ vi.mock('../printer/iap2-transport', async (importOriginal) => ({
 	Iap2Transport: { open: iap2.open, readAddress: iap2.readAddress }
 }));
 
-const { ADDRESS_NEEDED, INVALID_ADDRESS, Printer } = await import('./printer.svelte');
+const { ADDRESS_NEEDED, INVALID_ADDRESS, Printer, addressFromInput } = await import('./printer.svelte');
 
 const PAIRED = { name: 'Xiaomi...Photo Printer 1S-B146', address: TEST_BLUETOOTH_MAC };
 /** Another made-up, locally administered address: a wrong one for the test printer. */
@@ -1375,6 +1375,28 @@ describe("the serial route, no address known: the printer's own, from its access
 		await current.connectBluetooth();
 		expect(current.addressNeeded).toBe(true);
 		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('the letter O typed for the digit 0 (copied text can mix them up): read as 0, connects, and the field shows it corrected', async () => {
+		// A made-up, locally administered address with zeros in it, for a printer of its own.
+		const withZeros = '02:A0:3C:95:B1:40';
+		expect(addressFromInput('O2:aO:3c:95:b1:4o')).toBe(withZeros);
+		expect(addressFromInput('O2-AO-3C-95-B1-4O')).toBe(withZeros);
+		expect(addressFromInput('G2:A0:3C:95:B1:40')).toBeNull();
+		expect(addressFromInput('')).toBeNull();
+
+		const stored = rememberedStorage();
+		current = phone();
+		current.addressNeeded = true;
+		current.bluetoothMac = 'O2:AO:3C:95:B1:4O';
+		serialLinks({ bluetoothMac: withZeros });
+		await current.connectBluetooth();
+		expect(current.message).toBeNull();
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(serial.reopen).toHaveBeenCalledWith(expect.anything(), withZeros);
+		expect(current.bluetoothMac).toBe(withZeros);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(withZeros);
 	});
 
 	it('a malformed address typed into the field: says so, and tries nothing', async () => {

@@ -2,8 +2,7 @@
 	import { dev } from '$app/env';
 	import { BRIDGE } from '../printer/bridge-protocol';
 	import { describeErrorCode } from '../printer/error-codes';
-	import { normalizeMac } from '../printer/hannto';
-	import { printer } from '../state/printer.svelte';
+	import { addressFromInput, printer } from '../state/printer.svelte';
 
 	const ISSUES_URL = 'https://github.com/khromov/mi-photo-printer-studio-web/issues';
 	/**
@@ -52,9 +51,8 @@
 		const timer = setInterval(() => (connectingFor = Math.floor((Date.now() - started) / 1000)), 1000);
 		return () => clearInterval(timer);
 	});
-	const macValid = $derived(normalizeMac(printer.bluetoothMac) !== null);
-	/** The letter O typed for the digit 0: easy when copying text off the screen (Android's text selection). */
-	const letterO = $derived(/o/i.test(printer.bluetoothMac));
+	// An O counts as a 0 (Connect corrects it): copied text can turn one into the other.
+	const macValid = $derived(addressFromInput(printer.bluetoothMac) !== null);
 
 	// mixed_status is not polled during a job, so show what job_info reports instead.
 	const stateLabel = $derived.by(() => {
@@ -182,10 +180,7 @@
 						disabled={connecting}
 					/>
 					<p id="bt-help" class="hint">
-						{#if macTyped && !macValid && letterO}
-							That's the letter&nbsp;<code>O</code>: the address only has the digit&nbsp;<code>0</code> (zero), with the
-							letters A–F.
-						{:else if macTyped && !macValid}
+						{#if macTyped && !macValid}
 							Six pairs of hex digits, like 12:34:56:78:9A:BC.
 						{:else if phoneBluetooth}
 							It's in your phone's Bluetooth settings.
@@ -194,12 +189,6 @@
 								and connecting once by USB fills it in{/if}.
 						{/if}
 					</p>
-					{#if !(macTyped && !macValid && letterO)}
-						<p class="hint">
-							<strong>Zero, not the letter O:</strong> the address only has the digit&nbsp;<code>0</code>. Text
-							copied from the screen can turn it into an&nbsp;<code>O</code>, so check it.
-						</p>
-					{/if}
 					{#if phoneBluetooth}
 						<details class="more hint">
 							<summary>Where do I find it?</summary>
