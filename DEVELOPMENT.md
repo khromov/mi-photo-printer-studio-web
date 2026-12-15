@@ -237,7 +237,9 @@ The reverse engineering behind both is in private research notes, not in this re
 | The one-mode-per-connection rule and the plaintext refusal format | **verified live** on a printer added to Mi Home, read-only, through the bridge's macOS helper (above) |
 | The bridge reconnect (plaintext probe link closed, a new session opens a fresh link in legacy) | **verified live** through the bridge 0.2.0 on macOS, read-only: the new session got the printer on its first open, about 1.2 s after the probe link closed, and legacy `mixed_status` answered on it. The app's own client restructured around it then connected in plaintext as before |
 | The app's plaintext flow over Web Serial on Android | **verified live** in Chrome 158 on Android 13: connected without an address (plaintext), and printed a photo (299 frames, about 16 s to transfer). Chrome's chooser first said "No compatible devices found" for a printer that was paired long before; forgetting it and pairing again (printer on) fixed that, so Android's cached service list was stale |
-| Plaintext over Web Serial on Windows / Linux; the -8201 trigger for the reconnect | not yet tried on hardware (the test printer is added to Mi Home, so it never refuses the plaintext probe) |
+| Plaintext over Web Serial on Windows / Linux | not yet tried on hardware |
+| The -8201 trigger for the reconnect over Web Serial, with the address typed | **verified live** in Chrome 158 on Android 13 (2026-12-15), on a printer not added to Mi Home: refused, address asked for, then connected in legacy on a fresh link |
+| The address from the printer's accessory channel on Android | **verified live** in Chrome 158 on Android 13 (2026-12-15), on a printer not added to Mi Home, no address typed or remembered: one chooser (the serial port); `getPorts()` then also listed the iAP2 and WeChat ports; plaintext probe refused (-8201), the address read from the iAP2 identification in about 1.7 s, the serial port reopened in legacy, status and device info read. Then, in a freshly reset Chrome, the same with real taps, and a phone photo picked in the app and printed (job 27: 417 file frames, 372 KB, transfer 19.9 s and print 53 s by the printer's `job_info`). Chrome's chooser listed no port at all until Chrome was restarted after Bluetooth and the nearby-devices permission were turned on |
 | The local bridge on macOS | **verified live** (legacy): the app's own client → bridge → channel 1, no address typed |
 | The direct route on a Mac: iAP2 on channel 22 through Web Serial, legacy with the address from the identification | **verified live** in Chrome 159 on macOS 27 (firmware 2.1.2_0015), on a printer added to Mi Home: the address read from identification parameter 17/3 (equal to `device_info.mac`), legacy `mixed_status` as the first frame and `device_info`, and the test pattern printed at 250 ms per file frame (job 21: 231 × 918-byte frames, one packet each, 57.8 s, no resends, acknowledgements flat at about 28 ms; `print_job` channel 16) |
 | Plaintext inside the iAP2 session (the route before it went legacy-first) | **verified live**: status, device info and the test pattern printed at 300 and at 200 ms per file frame (jobs 19 and 20: 209 frames, no resends, acknowledgements flat at 40 / 47 ms) |
@@ -312,16 +314,41 @@ route is legacy from the start, below), one link per path and one wire per link
    -8201 of a printer not added to Mi Home, and also an answer that cannot be read or no answer
    within 5 s, which such a printer has never been seen to give and can no longer be tried
    here. Direct route: the port is closed and the same, already allowed, port opened again (no
-   chooser; an open that fails right away is retried for up to 3 s while the system lets go
+   chooser; an open that fails right away is retried for up to 6 s while the system lets go
    of the old link). Bridge: the bridge takes one open per session, so the app closes the
    session, waits until its socket has closed, and opens through a new one
    (`BridgeSession.reopen`); see the bridge below for how it hands the printer over. A late
    answer to the probe can only land on the closed link.
-4. Without an address: -8201 makes the app close the link and ask for the address; the field
-   only appears then, with a note that adding the printer in Mi Home removes the step. The
-   port is kept, so the next press skips the chooser (and probes again, then reconnects for
-   legacy). Anything else (no reply within 5 s, say) is a port that did not work, as before:
-   bridge fallback where there is one.
+4. Without an address, on the serial route: -8201 makes the app close the link and read the
+   address from the printer itself, on its Apple accessory channel (`#addressFromAccessory`).
+   Chrome on Android grants a site every port of the device picked in the chooser, so once
+   the user has picked the printer's serial port, `getPorts()` also returns its iAP2 port
+   (service class `00000000-deca-fade-deca-deafdecacaff`, channel 22) and the WeChat one; no
+   second chooser. The app opens that port only if exactly one is allowed, runs the iAP2 set-up
+   as on the Mac's route (below), but only up to the identification
+   (`Iap2Transport.readAddress`), takes the address from identification parameter 17/3, and
+   closes the port again. No External Accessory session and no Hannto frame go there. It then reopens the serial port in legacy with that address, as in 3,
+   and remembers the address once that connection works. Browsers cannot say which device a
+   port belongs to, so a wrong address there (another accessory) is only refused by the printer
+   (-8201), and nothing is remembered. Whether a failed legacy attempt brings up the address
+   field (`questionsAddress`): yes for a refusal, an answer that does not decrypt, or silence;
+   no when the link itself failed (the port did not reopen, a write failed) or the printer
+   answered under the key (a decrypted reply of any shape, an error other than -8201); anything
+   else (a dropped link) only for a typed or remembered address, as an address the printer
+   named is read again on the next press. After a probe that failed some other way (no
+   answer), a legacy attempt the printer refuses (-8201, or an answer that does not decrypt)
+   brings up the field too, and counts as the printer having answered. A failed
+   open there costs up to about 8 s (no iAP2 detect or SYN).
+5. If that does not work either (no such port, iAP2 failing, no address named): the app asks
+   for the address. The field only appears then; on a phone with a collapsed "Where do I find
+   it?" (Settings → Connected devices → the printer; the address ends like the printer's name,
+   `…1S-B146` → `…:B1:46`), on a computer with the note that connecting once by USB fills it
+   in. A letter O in what is typed is read as the digit 0 (copying text off the screen, as
+   Android's text selection does, can turn one into the other; O never occurs in an address).
+   The port is kept, so the next press skips the chooser (and probes again, then reconnects for
+   legacy).
+   Anything else (no reply within 5 s, say) is a port that did not work, as before: bridge
+   fallback where there is one.
 
 **The bridge** ([`bridge/`](bridge/README.md), `npx pocket-print-bridge@latest`, or
 `npm run bridge` from this repository) is a dependency-free Node CLI with a WebSocket server on
@@ -378,9 +405,10 @@ answered.
 
 **The address** is only needed on the legacy path: on the serial port and through the bridge
 only for a printer not added to Mi Home, on the Mac's iAP2 route for every printer. It is
-taken from the bridge's pairing list, from the printer's own iAP2 identification on the Mac's
-route, filled in from USB `device_info`, or typed into the Printer panel when the app asks for
-it (on the serial route only), and after a successful Bluetooth connection remembered in this
+taken from the bridge's pairing list, from the printer's own iAP2 identification (on the Mac's
+route, and on the serial route where the browser allows the printer's accessory port: Chrome on
+Android), filled in from USB `device_info`, or typed into the Printer panel when the app asks
+for it (on the serial route only, when nothing else worked), and after a successful Bluetooth connection remembered in this
 browser's `localStorage` (the plaintext `device_info` of a printer that was added only fills
 that in when nothing is remembered yet). An address is remembered only once a connection with
 it worked, so a refused one never replaces a proven one. Only the address: the key is
@@ -598,7 +626,9 @@ photos and no device identifiers.
   Serial in Chrome on Android. In plaintext: status, device info and a printed photo from a
   Python script, then the app's own flow through the bridge 0.2.0 on macOS and directly over
   Web Serial in Chrome on Android (detected without an address, a printed photo on each), and
-  the app staying on legacy through a 0.1.x bridge. On a Mac in Chrome, directly through iAP2:
+  the app staying on legacy through a 0.1.x bridge. In Chrome on Android, a printer not added to
+  Mi Home: the -8201 reconnect with a typed address, and with the address read from the
+  printer's accessory channel (iAP2), nothing typed, and a printed photo. On a Mac in Chrome, directly through iAP2:
   the open retry, the printer's address from its identification, legacy status and device info
   as the first frames, a printed photo on the legacy path (250 ms per file frame) and, before
   the route went legacy-first, two in plaintext (300 and 200 ms), the Disconnect notice, the
@@ -639,7 +669,7 @@ photos and no device identifiers.
   from the official plugin's calls and the firmware's handlers; the cleaning's `clean_data`
   follow-up likewise), the unverified `confirm_job`,
   USB on Windows, Linux and Android (see Browser requirements). Over Bluetooth: the plaintext
-  flow over Web Serial on Windows and Linux, the -8201 trigger for the legacy reconnect (on a printer not added to
-  Mi Home; the reconnect itself was checked through the bridge), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
+  flow over Web Serial on Windows and Linux, the address from the printer's accessory channel
+  there (Android only so far), Web Serial on Windows and Linux, and the bridge's Linux and Windows helpers.
   On a Mac: the iAP2 route in Edge and on macOS before 27. (With a printer not added to Mi Home
   it connected and took a whole photo on 2026-12-14; that job then waited for paper.)

@@ -7,9 +7,10 @@
  * directly through Web Serial: the printer's serial port, or on a Mac (Chrome, Edge) its Apple
  * accessory channel through iAP2. On the serial port and through the bridge, a printer added to
  * the Mi Home app takes plaintext and needs no address, and one that was not needs the legacy,
- * address-keyed path; on the Mac's route every printer uses the legacy path, keyed from the
- * address the printer names there (see `connectBluetooth`). The same client and allowlist serve
- * all of them.
+ * address-keyed path (on the serial port the address can come from the printer's accessory
+ * channel too, where the browser allows it: Chrome on Android); on the Mac's route every printer
+ * uses the legacy path, keyed from the address the printer names there (see `connectBluetooth`).
+ * The same client and allowlist serve all of them.
  */
 import {
 	isNotActivatedRefusal,
@@ -25,6 +26,7 @@ import { Iap2Error } from '../printer/iap2-link';
 import { Iap2Transport, iap2WireFormat, type Iap2Step, type Iap2Timing } from '../printer/iap2-transport';
 import {
 	PrinterClient,
+	UnreadableReplyError,
 	isEndedJobState,
 	isReadyToPrint,
 	type Timing,
@@ -36,6 +38,7 @@ import type { DeviceInfo, MixedStatus, PrintProgress, WireLogEntry } from '../pr
 import { BridgeSession } from '../printer/local-bridge';
 import {
 	WebSerialTransport,
+	grantedAccessoryPort,
 	grantedBluetoothPort,
 	isWebSerialSupported,
 	requestBluetoothPort,
@@ -110,7 +113,7 @@ class ReconnectForLegacy extends Error {}
 
 /** Shown when the address is needed. The field appears with it. */
 export const ADDRESS_NEEDED =
-	"This printer hasn't been added to the Mi Home app, so Bluetooth needs its address. Enter it below (it's in your Bluetooth settings) and connect again. Adding the printer in Mi Home skips this step.";
+	"This printer hasn't been added to the Mi Home app, and its Bluetooth address couldn't be read automatically. Enter the address below, then press Connect over Bluetooth again.";
 
 /**
  * On a Mac, Chrome opens the printer's Bluetooth port only once per run (a macOS quirk): after
@@ -136,6 +139,22 @@ const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 };
 
 const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
+
+/**
+ * The address typed into the field, normalised ("AA:BB:CC:DD:EE:FF"), or null if it is not one.
+ * The letter O counts as the digit 0: it never occurs in an address, and copying text off the
+ * screen (Android's text selection) can turn a 0 into an O.
+ */
+export function addressFromInput(text: string): string | null {
+	return normalizeMac(text.replace(/o/gi, '0'));
+}
+
+/** The address field holds something that is not an address. */
+export const INVALID_ADDRESS =
+	"That doesn't look like a Bluetooth address. It's six pairs of the digits 0–9 and the letters A–F, like 12:34:56:78:9A:BC.";
+
+/** While the serial route reads the address of a printer not added to Mi Home from the printer. */
+const ADDRESS_STEP = "Getting the printer's Bluetooth address from it…";
 
 /**
  * Why the Mac's direct route did not work when the printer refused its first command (-8201).
@@ -194,6 +213,8 @@ interface ProbeOutcome {
 	printer: boolean;
 	/** It refused plaintext: not added to Mi Home, so the legacy path and its address. */
 	refused: boolean;
+	/** After the probe, a legacy link was opened with an address: its own requests decided. */
+	legacy: boolean;
 }
 
 function describe(error: unknown): string {
@@ -202,6 +223,27 @@ function describe(error: unknown): string {
 		return 'The browser blocked access to the printer. Check the site permissions and try again.';
 	}
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Whether a failed legacy attempt, on a link after the printer refused the plaintext probe, puts
+ * the address keying it in question (so the field to correct it is shown). `typed`: the address
+ * was typed or remembered, not named by the printer itself.
+ *
+ *   yes   the printer refused it (-8201), its answer did not decrypt, or it stayed silent
+ *   no    the link itself failed (the port did not open, a write failed: `transport`), or the
+ *         printer answered under the key (an answer that decrypted, whatever its shape, or an
+ *         error other than -8201): the address is right, whatever went wrong
+ *   else  (a dropped link, say) only an address the user gave: one the printer named would
+ *         send them hunting for nothing, and the next press reads it again
+ */
+function questionsAddress(error: unknown, typed: boolean): boolean {
+	if (isNotActivatedRefusal(error) || error instanceof UnreadableReplyError) return true;
+	if (isPrinterError(error, 'transport') || isPrinterError(error, 'unexpected-reply') || isPrinterError(error, 'rpc')) {
+		return false;
+	}
+	if (isPrinterError(error, 'timeout')) return true;
+	return typed;
 }
 
 function describeConnectFailure(error: unknown, link: Link): string {
@@ -457,9 +499,11 @@ export class Printer {
 	 * One that was not answers `event.rpt_err` -8201. If the address is known (the bridge's
 	 * pairing, remembered, from USB, or typed), the app then closes that link and opens a fresh
 	 * one for legacy (the printer fixes each link's mode with its first frame), and so it does
-	 * after any other failed probe but a closed link. If it is not known, -8201 stops the
-	 * connection and asks for it (`addressNeeded`); the next press reuses the port without the
-	 * chooser.
+	 * after any other failed probe but a closed link. If it is not known, on the serial port the
+	 * app reads it from the printer's Apple accessory channel, where the browser allows that
+	 * (`#addressFromAccessory`: Chrome on Android), and goes on in legacy with it. If that does
+	 * not work either, -8201 stops the connection and asks for it (`addressNeeded`); the next
+	 * press reuses the port without the chooser.
 	 *
 	 * Must be called from a click: the direct route may show the browser's port chooser.
 	 */
@@ -482,7 +526,14 @@ export class Printer {
 		let accessory: Extract<AccessoryOutcome, { kind: 'failed' }> | null = null;
 		if (this.directBluetooth) {
 			// Only the legacy path needs it, and only for a printer not added to Mi Home.
-			const mac = normalizeMac(this.bluetoothMac);
+			const mac = addressFromInput(this.bluetoothMac);
+			if (this.addressNeeded && mac === null && this.bluetoothMac.trim() !== '') {
+				// Typed into the field, but not an address: say so rather than go on without it.
+				this.message = INVALID_ADDRESS;
+				return;
+			}
+			// Show the address as it is used (an O typed for a 0 corrected, the format tidied).
+			if (mac !== null) this.bluetoothMac = mac;
 			let port: SerialPortLike;
 			try {
 				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());
@@ -502,18 +553,24 @@ export class Printer {
 			this.connection = 'connecting';
 			this.link = 'bluetooth';
 			/** What the probe found out on this port, should the connection fail after it. */
-			const seen: ProbeOutcome = { printer: false, refused: false };
+			const seen: ProbeOutcome = { printer: false, refused: false, legacy: false };
 			try {
 				// Legacy after a failed probe needs a fresh link: the same port, opened again.
-				const open = (fresh: boolean) =>
-					fresh ? WebSerialTransport.reopen(port, mac) : WebSerialTransport.open(port, mac);
-				const path = await this.#attachBluetooth(open, mac, true, seen);
+				const open = (fresh: boolean, address: string | null) =>
+					fresh ? WebSerialTransport.reopen(port, address) : WebSerialTransport.open(port, address);
+				// With no address known, a printer not added to Mi Home names its own on its
+				// accessory channel (Chrome on Android allows that port along with this one).
+				const findAddress = mac ? undefined : () => this.#addressFromAccessory();
+				const { path, address } = await this.#attachBluetooth(open, mac, true, seen, findAddress);
 				this.bluetoothRoute = 'direct';
-				this.#note(`connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]})`);
-				if (path === 'legacy' && mac) {
+				this.#note(
+					`connected over Bluetooth directly (Web Serial, ${PATH_NAME[path]}` +
+						`${path === 'legacy' && address !== mac ? ', with the address the printer named on its accessory channel' : ''})`
+				);
+				if (path === 'legacy' && address) {
 					// The address worked: remember it.
-					this.bluetoothMac = mac;
-					saveMac(mac);
+					this.bluetoothMac = address;
+					saveMac(address);
 				} else {
 					this.#rememberReportedMac();
 				}
@@ -526,8 +583,20 @@ export class Printer {
 					this.message = ADDRESS_NEEDED;
 					return;
 				}
-				// Not added to Mi Home, and the address did not work: show it, to be corrected.
-				if (seen.refused) this.addressNeeded = true;
+				// Not added to Mi Home, and the legacy link with the address failed: show the field if that
+				// puts the address in question, so it can be corrected (`questionsAddress`). For the address
+				// the printer named, also hide a field left from an earlier attempt: nothing typed to keep.
+				// An answer on the legacy link, whatever it said, came from the printer.
+				if (seen.legacy && (isPrinterError(error, 'rpc') || isPrinterError(error, 'unexpected-reply'))) seen.printer = true;
+				if (seen.refused) {
+					const questioned = questionsAddress(error, mac !== null);
+					if (mac === null) this.addressNeeded = questioned;
+					else if (questioned) this.addressNeeded = true;
+				} else if (seen.legacy && (isNotActivatedRefusal(error) || error instanceof UnreadableReplyError)) {
+					// The probe failed some other way (silence, say), and then the printer refused the
+					// legacy key or answered in a way it did not decrypt: the address is wrong.
+					this.addressNeeded = true;
+				}
 				// The browser cannot tell us which device a port belongs to, so the port may be the
 				// wrong one (another paired device). Forget it, so the next try shows the list,
 				// unless the printer has answered on it.
@@ -839,7 +908,7 @@ export class Printer {
 				}
 			}
 		};
-		const path = await this.#attachBluetooth(open, printer.address, session.plaintext);
+		const { path } = await this.#attachBluetooth(open, printer.address, session.plaintext);
 		this.bluetoothRoute = 'bridge';
 		this.#record({
 			at: Date.now(),
@@ -1019,46 +1088,99 @@ export class Printer {
 	}
 
 	/**
-	 * Connect over Bluetooth and return the path taken. `open(false)` opens the first link,
-	 * `open(true)` a fresh one to the same printer.
+	 * Connect over Bluetooth and return the path taken, with the address keying it on the
+	 * legacy path. `open(false, address)` opens the first link, `open(true, address)` a fresh one
+	 * to the same printer; `address` is the one the link's legacy frames are keyed with, if any.
 	 *
 	 * The printer fixes each link's mode with the first frame it gets on it and refuses frames
 	 * of the other kind there (a plaintext -8201), so a link never carries both: the probe gets
 	 * a link of its own. With `plaintext`, `device_info` in plaintext first; a reply keeps that
 	 * link, plaintext. With `mac`, any other outcome but the link closing (-8201 from a printer
 	 * not added to Mi Home, silence, an unreadable answer) closes it and opens a fresh link in
-	 * legacy from its first frame, whose own requests then decide. Without `mac`, -8201 throws
-	 * AddressNeeded and anything else fails the connection, as a port that is not the printer.
+	 * legacy from its first frame, whose own requests then decide. Without `mac`, -8201 asks
+	 * `findAddress` for the printer's address, after the probe's link has closed, and goes on in
+	 * legacy with it on a fresh link; without `findAddress`, or when it finds none, -8201 throws
+	 * AddressNeeded. Anything else fails the connection, as a port that is not the printer.
 	 * `seen` records what the probe found, for the caller to act on if the connection fails
 	 * later. Without `plaintext` (an old bridge), legacy from the first frame; `mac` is then
 	 * required.
 	 */
 	async #attachBluetooth(
-		open: (fresh: boolean) => Promise<Transport>,
+		open: (fresh: boolean, address: string | null) => Promise<Transport>,
 		mac: string | null,
 		plaintext: boolean,
-		seen: ProbeOutcome = { printer: false, refused: false }
-	): Promise<BluetoothPath> {
+		seen: ProbeOutcome = { printer: false, refused: false, legacy: false },
+		findAddress?: () => Promise<string | null>
+	): Promise<{ path: BluetoothPath; address: string | null }> {
 		if (!plaintext && !mac) throw new AddressNeeded();
+		let address = mac;
 		let fresh = false;
 		if (plaintext) {
 			try {
-				await this.#attach(await open(false), plainWireFormat(), (client) => this.#probe(client, mac, seen));
+				const probe = (client: PrinterClient) => this.#probe(client, mac, seen, findAddress !== undefined);
+				await this.#attach(await open(false, null), plainWireFormat(), probe);
 				this.bluetoothPath = 'plain';
-				return 'plain';
+				return { path: 'plain', address: null };
 			} catch (error) {
-				if (!(error instanceof ReconnectForLegacy)) throw error;
+				if (error instanceof AddressNeeded && findAddress) {
+					// #attach closed the probe's link: only now is the printer asked on another channel.
+					address = await findAddress();
+					if (!address) throw error;
+				} else if (!(error instanceof ReconnectForLegacy)) {
+					throw error;
+				}
 			}
 			// #attach closed the probe's link before passing that on.
 			fresh = true;
 		}
-		await this.#attach(await open(fresh), legacyWireFormat(mac as string));
+		seen.legacy = true;
+		await this.#attach(await open(fresh, address), legacyWireFormat(address as string));
 		this.bluetoothPath = 'legacy';
-		return 'legacy';
+		return { path: 'legacy', address };
+	}
+
+	/**
+	 * The serial route's way to the address of a printer not added to Mi Home: its Apple
+	 * accessory channel (iAP2), where the printer names its own Bluetooth address in its
+	 * identification, as on the Mac's route. Chrome on Android allows that port along with the
+	 * serial port picked in the chooser (`grantedAccessoryPort`); without it, or should anything
+	 * fail there, null, and the user is asked for the address. `Iap2Transport.readAddress` opens
+	 * the port, sets up iAP2 up to the identification and closes it again: no External Accessory
+	 * session, no Hannto frame. The legacy connection then proves the address.
+	 */
+	async #addressFromAccessory(): Promise<string | null> {
+		let port: SerialPortLike | null;
+		try {
+			port = await grantedAccessoryPort();
+		} catch {
+			port = null;
+		}
+		if (!port) {
+			this.#note("its Bluetooth address can't be read from the printer here: this site may not use its accessory channel");
+			return null;
+		}
+		this.connectStep = ADDRESS_STEP;
+		try {
+			const { address, problem } = await Iap2Transport.readAddress(port, {
+				timing: this.#iap2Timing,
+				log: (text) => this.#note(text)
+			});
+			this.#note(
+				address
+					? "read the printer's Bluetooth address from its accessory channel (iAP2 identification)"
+					: `the printer's accessory channel named no usable Bluetooth address (${problem ?? 'none'})`
+			);
+			return address;
+		} catch (error) {
+			this.#note(`could not read the printer's Bluetooth address from its accessory channel: ${describe(error)}`);
+			return null;
+		} finally {
+			this.connectStep = null;
+		}
 	}
 
 	/** The plaintext probe on a link of its own; see `#attachBluetooth`. */
-	async #probe(client: PrinterClient, mac: string | null, seen: ProbeOutcome): Promise<DeviceInfo> {
+	async #probe(client: PrinterClient, mac: string | null, seen: ProbeOutcome, canFindAddress = false): Promise<DeviceInfo> {
 		try {
 			const info = await client.getDeviceInfo();
 			seen.printer = true;
@@ -1071,7 +1193,11 @@ export class Printer {
 			const why = refused
 				? 'the printer refused plaintext (-8201): it is not added to the Mi Home app'
 				: `the plaintext probe did not work (${describe(error)})`;
-			const next = mac ? 'reconnecting for the legacy path' : 'its Bluetooth address is needed';
+			const next = mac
+				? 'reconnecting for the legacy path'
+				: canFindAddress
+					? "reading its Bluetooth address from the printer's accessory channel"
+					: 'its Bluetooth address is needed';
 			this.#record({ at: Date.now(), dir: 'note', text: `${why}; ${next}` });
 			throw mac ? new ReconnectForLegacy() : new AddressNeeded();
 		}

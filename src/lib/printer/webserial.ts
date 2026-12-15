@@ -86,6 +86,12 @@ function isSppPort(port: SerialPortLike): boolean {
 	return id === 0x1101 || (typeof id === 'string' && id.toLowerCase() === BLUETOOTH.sppServiceClassId);
 }
 
+/** Is this the printer's Apple accessory (iAP2) record? */
+function isAccessoryPort(port: SerialPortLike): boolean {
+	const id = port.getInfo().bluetoothServiceClassId;
+	return typeof id === 'string' && id.toLowerCase() === BLUETOOTH.accessoryServiceClassId;
+}
+
 /**
  * The Bluetooth serial port this site was already allowed to use, if there is exactly one: a
  * repeat connection then needs no chooser. Null otherwise (call requestBluetoothPort).
@@ -94,6 +100,20 @@ export async function grantedBluetoothPort(): Promise<SerialPortLike | null> {
 	const api = serial();
 	if (!api) return null;
 	const ports = (await api.getPorts()).filter(isSppPort);
+	return ports.length === 1 ? ports[0] : null;
+}
+
+/**
+ * The printer's Apple accessory port (iAP2, channel 22) this site may already use, if there is
+ * exactly one; null otherwise. Chrome on Android grants every port of the device picked in the
+ * chooser, so after the user picks the printer's serial port this one is allowed too, and
+ * nothing is shown. The browser cannot say which device a port belongs to: whatever is read
+ * there is only used if the printer then accepts it.
+ */
+export async function grantedAccessoryPort(): Promise<SerialPortLike | null> {
+	const api = serial();
+	if (!api) return null;
+	const ports = (await api.getPorts()).filter(isAccessoryPort);
 	return ports.length === 1 ? ports[0] : null;
 }
 
@@ -149,14 +169,17 @@ export class WebSerialTransport implements Transport {
 	 * Open `port` again right after a transport on it was closed: a fresh RFCOMM link to the
 	 * same printer, without the chooser (the printer fixes each link's mode with its first
 	 * frame, so a link that carried plaintext cannot go on in legacy). The system may need a
-	 * moment to let go of the old link, so an open that fails is retried for a short while.
+	 * moment to let go of the old link, so an open that fails is retried for a while: 6 s by
+	 * default. Seen live on Android 13 (Chrome 158), right after the printer's accessory channel
+	 * closed: one attempt failed at once, the next took 2.8 s to open, 3.5 s in all; another
+	 * time the first attempt opened in 0.2 s.
 	 */
 	static async reopen(
 		port: SerialPortLike,
 		mac: string | null,
 		options: { timeoutMs?: number; retryMs?: number } = {}
 	): Promise<WebSerialTransport> {
-		const deadline = Date.now() + (options.timeoutMs ?? 3000);
+		const deadline = Date.now() + (options.timeoutMs ?? 6000);
 		for (;;) {
 			try {
 				return await WebSerialTransport.open(port, mac);

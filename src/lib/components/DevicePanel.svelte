@@ -2,8 +2,7 @@
 	import { dev } from '$app/env';
 	import { BRIDGE } from '../printer/bridge-protocol';
 	import { describeErrorCode } from '../printer/error-codes';
-	import { normalizeMac } from '../printer/hannto';
-	import { printer } from '../state/printer.svelte';
+	import { addressFromInput, printer } from '../state/printer.svelte';
 
 	const ISSUES_URL = 'https://github.com/khromov/mi-photo-printer-studio-web/issues';
 	/**
@@ -37,6 +36,10 @@
 
 	const connecting = $derived(printer.connection === 'connecting');
 	const macTyped = $derived(printer.bluetoothMac.trim() !== '');
+	/** A phone (no bridge) whose browser reaches the printer by itself: Chrome on Android. */
+	const phoneBluetooth = $derived(printer.directBluetooth && !printer.bridgeSupported);
+	/** "Chrome", "Edge" or "the browser", for the setup steps. */
+	const browser = $derived(printer.browserName);
 
 	// Seconds since a Bluetooth connection attempt started: the Mac's direct route can take a
 	// while, and a running count shows it is not stuck.
@@ -48,7 +51,8 @@
 		const timer = setInterval(() => (connectingFor = Math.floor((Date.now() - started) / 1000)), 1000);
 		return () => clearInterval(timer);
 	});
-	const macValid = $derived(normalizeMac(printer.bluetoothMac) !== null);
+	// An O counts as a 0 (Connect corrects it): copied text can turn one into the other.
+	const macValid = $derived(addressFromInput(printer.bluetoothMac) !== null);
 
 	// mixed_status is not polled during a job, so show what job_info reports instead.
 	const stateLabel = $derived.by(() => {
@@ -146,6 +150,18 @@
 					void printer.connectBluetooth();
 				}}
 			>
+				{#if phoneBluetooth && !printer.addressNeeded}
+					<!-- Chrome on Android lists no printer if Bluetooth or its nearby-devices permission was
+					     switched on while it ran (seen on a fresh install): hence step 3. -->
+					<ol class="setup hint">
+						<li>Switch the printer on and pair it in your phone's Bluetooth settings.</li>
+						<li>Press <strong>Connect over Bluetooth</strong>. If {browser} asks to find nearby devices, allow it.</li>
+						<li>
+							Printer not in the list? Close {browser} completely (swipe it away from your recent apps), open it
+							again and press <strong>Connect over Bluetooth</strong> again.
+						</li>
+					</ol>
+				{/if}
 				{#if printer.directBluetooth && printer.addressNeeded}
 					<!-- Only for a printer not added to Mi Home: the legacy path is keyed from it. -->
 					<label for="bt-address" class="eyebrow">Printer's Bluetooth address</label>
@@ -166,12 +182,28 @@
 					<p id="bt-help" class="hint">
 						{#if macTyped && !macValid}
 							Six pairs of hex digits, like 12:34:56:78:9A:BC.
+						{:else if phoneBluetooth}
+							It's in your phone's Bluetooth settings.
 						{:else}
-							Pair the printer with this computer first. Its address is in your Bluetooth settings.
+							Pair the printer with this computer first. Its address is in your Bluetooth settings{#if printer.usbSupported},
+								and connecting once by USB fills it in{/if}.
 						{/if}
 					</p>
+					{#if phoneBluetooth}
+						<details class="more hint">
+							<summary>Where do I find it?</summary>
+							<ol>
+								<li>Open your phone's <strong>Settings</strong>, then <strong>Connected devices</strong> (on some phones, <strong>Bluetooth</strong>).</li>
+								<li>Tap the printer, or the ⚙ next to it. If it isn't listed, look under <strong>Saved devices</strong> → <strong>See all</strong>.</li>
+								<li>
+									The address is near the bottom, like <code>12:34:56:78:9A:BC</code>. It ends like the printer's name: <em>…1S-B146</em>
+									→ <code>…:B1:46</code>.
+								</li>
+							</ol>
+						</details>
+					{/if}
 				{/if}
-				<button type="submit" class="btn wide" disabled={connecting}>
+				<button type="submit" class="btn wide" disabled={connecting || (printer.addressNeeded && macTyped && !macValid)}>
 					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
 						<path d="m4.5 5.5 8 7L9 15.5v-13l3.5 3-8 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
 					</svg>
@@ -425,6 +457,26 @@
 	.tip svg {
 		flex: none;
 		color: var(--ink-soft);
+	}
+
+	.setup,
+	.more ol {
+		margin: 0;
+		padding-left: 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.more ol {
+		margin-top: 6px;
+	}
+
+	.more summary {
+		cursor: pointer;
+		width: fit-content;
+		color: var(--ink);
+		font-weight: 600;
 	}
 
 	.bridge-help ol {

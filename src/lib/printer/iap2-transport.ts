@@ -57,7 +57,7 @@ import { PrinterError } from './errors';
 import { assertSafeBluetoothFrames } from './guard';
 import { CHANNEL, deriveLegacyKey, normalizeMac, parseFrames, type Frame } from './hannto';
 import { eaChunkSize, encodeEaPayload, parseEaPayload } from './iap2';
-import { Iap2Control } from './iap2-control';
+import { Iap2Control, type Iap2Accessory } from './iap2-control';
 import { Iap2Error, Iap2Link, type MessageResult } from './iap2-link';
 import type { WireFormat } from './protocol';
 import type { Transport } from './transport';
@@ -248,6 +248,39 @@ export class Iap2Transport implements Transport {
 		return transport;
 	}
 
+	/**
+	 * Only the printer's Bluetooth address: open the port (once more at once if the first open
+	 * fails), set up iAP2 up to the printer's identification, and close the port again. No
+	 * External Accessory session and no Hannto frame. For the serial route, which needs the
+	 * address of a printer not added to Mi Home and reaches this channel only for it (Chrome on
+	 * Android allows the port along with the serial one). `address` is null when the
+	 * identification names no usable one (`problem` says why). Throws an Iap2Error, as `open`.
+	 */
+	static async readAddress(
+		port: SerialPortLike,
+		options: Omit<Iap2TransportOptions, 'rememberedAddress'> = {}
+	): Promise<{ address: string | null; problem: string | null }> {
+		const timing: Iap2Timing = { ...IAP2.timing, ...options.timing };
+		const log = options.log ?? (() => {});
+		await openPort(port, log, options.onStep);
+		if (!port.readable || !port.writable) {
+			await port.close().catch(() => {});
+			throw new Iap2Error('open', 'transport', 'The Bluetooth serial port opened without streams. Nothing was sent.', undefined, true);
+		}
+		options.onStep?.('linking');
+		const transport = new Iap2Transport(port, timing, log, null);
+		try {
+			const accessory = await transport.#identify();
+			return { address: accessory.address, problem: accessory.addressProblem };
+		} catch (error) {
+			if (error instanceof Iap2Error) throw error;
+			throw new Iap2Error('setup', 'transport', `Setting up the accessory link failed: ${describeError(error)}`, error);
+		} finally {
+			transport.#ended = true;
+			await transport.#shutdown();
+		}
+	}
+
 	/** Link statistics and the current file-frame interval, for tests and the log. */
 	get stats() {
 		return { ...this.#link.stats, intervalMs: this.#interval };
@@ -307,7 +340,8 @@ export class Iap2Transport implements Transport {
 
 	/* ------------------------------------------------------------- set-up */
 
-	async #setUp(): Promise<void> {
+	/** Link sync, then the printer's authentication and identification: what it is, and its address. */
+	async #identify(): Promise<Iap2Accessory> {
 		const params = await this.#link.handshake();
 		const { floor } = this.#link;
 		this.#log(
@@ -316,7 +350,13 @@ export class Iap2Transport implements Transport {
 		);
 		const control = new Iap2Control(this.#link, floor.controlSession as number, { timing: this.#timing, log: (text) => this.#log(`iap2: ${text}`) });
 		this.#control = control;
-		const accessory = await control.identify(IAP2.protocolName);
+		return control.identify(IAP2.protocolName);
+	}
+
+	async #setUp(): Promise<void> {
+		const accessory = await this.#identify();
+		const control = this.#control as Iap2Control;
+		const { floor } = this.#link;
 		// The path for this link, decided before its first Hannto frame fixes the printer's mode.
 		if (accessory.address) {
 			this.address = accessory.address;

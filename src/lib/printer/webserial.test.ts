@@ -13,6 +13,8 @@ import { PrinterClient, encodeJsonCommand } from './protocol';
 import { FakePrinter, SAMPLE_DEVICE_INFO, SAMPLE_STATUS, TEST_BLUETOOTH_MAC } from './test-utils';
 import {
 	WebSerialTransport,
+	grantedAccessoryPort,
+	grantedBluetoothPort,
 	isWebSerialSupported,
 	requestBluetoothPort,
 	type SerialPortLike
@@ -126,6 +128,33 @@ describe('Web Serial detection and the port chooser', () => {
 	it('rejects cleanly without Web Serial', async () => {
 		vi.stubGlobal('navigator', {});
 		await expect(requestBluetoothPort()).rejects.toMatchObject({ code: 'transport' });
+	});
+});
+
+describe('ports the site may already use', () => {
+	const portWith = (bluetoothServiceClassId: string) => ({ getInfo: () => ({ bluetoothServiceClassId }) });
+	// What Chrome 158 on Android listed after the user picked the printer's serial port once:
+	// every port of the printer, its Apple accessory record and the WeChat one included.
+	const accessory = portWith('00000000-deca-fade-deca-deafdecacaff');
+	const spp = portWith('00001101-0000-1000-8000-00805f9b34fb');
+	const printerPorts = [accessory, portWith('e5b152ed-6b46-09e9-4678-665e9a972cbc'), spp];
+
+	it("finds the printer's serial port and its accessory port among them", async () => {
+		vi.stubGlobal('navigator', { serial: { getPorts: async () => printerPorts } });
+		await expect(grantedBluetoothPort()).resolves.toBe(spp);
+		await expect(grantedAccessoryPort()).resolves.toBe(accessory);
+	});
+
+	it('takes an accessory port only when there is exactly one, and its id in any case', async () => {
+		const upper = portWith('00000000-DECA-FADE-DECA-DEAFDECACAFF');
+		vi.stubGlobal('navigator', { serial: { getPorts: async () => [upper, spp] } });
+		await expect(grantedAccessoryPort()).resolves.toBe(upper);
+		vi.stubGlobal('navigator', { serial: { getPorts: async () => [accessory, upper] } });
+		await expect(grantedAccessoryPort()).resolves.toBeNull();
+		vi.stubGlobal('navigator', { serial: { getPorts: async () => [spp] } });
+		await expect(grantedAccessoryPort()).resolves.toBeNull();
+		vi.stubGlobal('navigator', {});
+		await expect(grantedAccessoryPort()).resolves.toBeNull();
 	});
 });
 
@@ -287,6 +316,26 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		);
 		expect(isPrinterError(error, 'transport')).toBe(true);
 		expect(stuck.port.open.mock.calls.length).toBeGreaterThan(1);
+	});
+
+	it('by default keeps trying for 6 s: seen live, the port took 3.5 s to open again after the accessory channel', async () => {
+		vi.useFakeTimers();
+		try {
+			// 12 failures 300 ms apart: the 13th open, 3.6 s in, works.
+			const slow = mockPort({ failOpens: 12 });
+			const pending = WebSerialTransport.reopen(slow.serialPort, TEST_BLUETOOTH_MAC);
+			await vi.advanceTimersByTimeAsync(4000);
+			const transport = await pending;
+			expect(slow.port.open).toHaveBeenCalledTimes(13);
+			await transport.close();
+
+			const stuck = mockPort({ failOpens: 1000 });
+			const failed = WebSerialTransport.reopen(stuck.serialPort, TEST_BLUETOOTH_MAC).catch((e: unknown) => e);
+			await vi.advanceTimersByTimeAsync(6500);
+			expect(isPrinterError(await failed, 'transport')).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('loses the connection cleanly when the link drops mid-request', async () => {

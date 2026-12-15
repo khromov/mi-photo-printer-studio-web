@@ -31,11 +31,20 @@ Chrome can connect directly only once each time it runs: after you disconnect, o
 printer switches itself off (about 10 minutes after the last print), the app uses the bridge,
 and quitting Chrome (⌘Q) and reopening it lets it connect directly again.
 
-**Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed. Pair the
-printer with your phone and press **Connect over Bluetooth**. No address is needed if the
-printer has been added to the Mi Home app; otherwise the app asks for it (it's in your
-Bluetooth settings). If Chrome says **No compatible devices found**, forget the printer in your
-phone's Bluetooth settings and pair it again while it's switched on.
+**Android.** Chrome on Android connects over Bluetooth by itself, no bridge needed:
+
+1. Switch the printer on and pair it in your phone's Bluetooth settings.
+2. Press **Connect over Bluetooth**. If Chrome asks to find nearby devices, allow it.
+3. Printer not in the list (**No compatible devices found**)? Close Chrome completely (swipe it
+   away from your recent apps), open it again and press **Connect over Bluetooth** again. Chrome
+   can miss the printer when Bluetooth or its nearby-devices permission was switched on while it
+   was running. If it's still missing, forget the printer in your Bluetooth settings and pair it
+   again.
+
+No address is needed, whether or not the printer has been added to the Mi Home app: the app
+reads it from the printer. Only if that doesn't work does it ask for it. You'll find it in
+**Settings → Connected devices → the printer** (on some phones under **Bluetooth**); it ends like
+the printer's name, so a printer called `…1S-B146` has an address ending in `:B1:46`.
 
 **iPhone and iPad** can't connect to the printer: Apple doesn't let browsers there use USB or
 this kind of Bluetooth. You can still load a photo and check the crop.
