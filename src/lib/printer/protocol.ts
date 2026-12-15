@@ -449,6 +449,18 @@ interface Waiter {
 
 const MAX_RX_CHARS = 65536;
 
+/**
+ * An answer to a request arrived but could not be read: on the Bluetooth legacy path it did not
+ * decrypt under the key in use, which almost always means a wrong address. (A reply that was
+ * read but has an unknown shape is a plain `unexpected-reply` PrinterError.)
+ */
+export class UnreadableReplyError extends PrinterError {
+	constructor(message: string, detail: string) {
+		super('unexpected-reply', message, detail);
+		this.name = 'UnreadableReplyError';
+	}
+}
+
 export class PrinterClient {
 	/** Called once when the connection ends (with an error if the device went away). */
 	onClose: ((error?: Error) => void) | null = null;
@@ -889,8 +901,7 @@ export class PrinterClient {
 					return { done: false, error, end };
 				}
 				if (this.#unreadable !== null) {
-					const error = new PrinterError(
-						'unexpected-reply',
+					const error = new UnreadableReplyError(
 						`The printer answered ${method}, but the answer could not be decrypted. ` +
 							'Check the Bluetooth address: the encryption key is made from it.',
 						this.#unreadable

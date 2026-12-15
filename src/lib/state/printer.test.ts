@@ -1326,6 +1326,57 @@ describe("the serial route, no address known: the printer's own, from its access
 		expect(stored.has(MAC_STORAGE_KEY)).toBe(false);
 	});
 
+	it('the address read, but the legacy reply has an unknown shape: it decrypted, so no address field', async () => {
+		current = phone();
+		serialLinks({ status: [] as unknown as FakePrinterOptions['status'] });
+		accessoryNames();
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toMatch(/mixed_status came back in an unknown shape/);
+		expect(current.addressNeeded).toBe(false);
+	});
+
+	it('a field left from an earlier attempt goes once the address the printer names fails some other way', async () => {
+		current = phone();
+		serialLinks();
+		// First the accessory channel of another device: refused, the field shown.
+		accessoryNames(OTHER_MAC);
+		await current.connectBluetooth();
+		expect(current.addressNeeded).toBe(true);
+		// Then the printer's own, but the serial port does not open again: nothing to type.
+		accessoryNames();
+		serial.reopen.mockRejectedValue(new PrinterError('transport', "The browser could not open the printer's Bluetooth serial port. Nothing was sent."));
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(false);
+	});
+
+	it('a remembered or typed address whose legacy link goes quiet: the field, so it can be corrected', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		serialLinks({ silentMethods: ['mixed_status'] });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toMatch(/did not answer over Bluetooth/);
+		expect(current.addressNeeded).toBe(true);
+		expect(iap2.readAddress).not.toHaveBeenCalled();
+	});
+
+	it('a typed address the port could not even be reopened for: the field stays as it was', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		serialLinks();
+		serial.reopen.mockRejectedValue(new PrinterError('transport', "The browser could not open the printer's Bluetooth serial port. Nothing was sent."));
+		await current.connectBluetooth();
+		// Remembered, field hidden: the address was never tried, so it is not put in question.
+		expect(current.addressNeeded).toBe(false);
+		// Typed into the visible field: it stays, with what was typed.
+		current.addressNeeded = true;
+		await current.connectBluetooth();
+		expect(current.addressNeeded).toBe(true);
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+	});
+
 	it('a malformed address typed into the field: says so, and tries nothing', async () => {
 		current = phone();
 		current.addressNeeded = true;

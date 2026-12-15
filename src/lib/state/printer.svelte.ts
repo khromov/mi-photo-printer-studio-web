@@ -26,6 +26,7 @@ import { Iap2Error } from '../printer/iap2-link';
 import { Iap2Transport, iap2WireFormat, type Iap2Step, type Iap2Timing } from '../printer/iap2-transport';
 import {
 	PrinterClient,
+	UnreadableReplyError,
 	isEndedJobState,
 	isReadyToPrint,
 	type Timing,
@@ -215,10 +216,11 @@ function describe(error: unknown): string {
 
 /**
  * The printer refused a legacy request (-8201) or its answer did not decrypt: on a link whose
- * probe the printer refused, that means the address keying it is wrong.
+ * probe the printer refused, that means the address keying it is wrong. (An answer that
+ * decrypted, whatever its shape, proves the key.)
  */
 function isAddressRefusal(error: unknown): boolean {
-	return isNotActivatedRefusal(error) || isPrinterError(error, 'unexpected-reply');
+	return isNotActivatedRefusal(error) || error instanceof UnreadableReplyError;
 }
 
 function describeConnectFailure(error: unknown, link: Link): string {
@@ -556,9 +558,15 @@ export class Printer {
 					this.message = ADDRESS_NEEDED;
 					return;
 				}
-				// Not added to Mi Home, and the address did not work: show it, to be corrected. Not when
-				// the link failed some other way (the reopen, a lost link): the address was not refused.
-				if (seen.refused && isAddressRefusal(error)) this.addressNeeded = true;
+				// Not added to Mi Home, and the legacy link with the address failed: show the field, so the
+				// address can be corrected. A typed or remembered address, unless the port never opened
+				// (nothing was sent with it); the printer refusing it is not the only sign of a wrong one.
+				// The address the printer named itself, only if the printer refused it: otherwise an empty
+				// field would send the user hunting for nothing, and the next press reads it again.
+				if (seen.refused) {
+					if (mac === null) this.addressNeeded = isAddressRefusal(error);
+					else if (!isPrinterError(error, 'transport')) this.addressNeeded = true;
+				}
 				// The browser cannot tell us which device a port belongs to, so the port may be the
 				// wrong one (another paired device). Forget it, so the next try shows the list,
 				// unless the printer has answered on it.

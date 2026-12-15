@@ -330,8 +330,10 @@ route is legacy from the start, below), one link per path and one wire per link
    closes the port again. No External Accessory session and no Hannto frame go there. It then reopens the serial port in legacy with that address, as in 3,
    and remembers the address once that connection works. Browsers cannot say which device a
    port belongs to, so a wrong address there (another accessory) is only refused by the printer
-   (-8201), and nothing is remembered; only such a refusal (or an answer that does not decrypt)
-   brings up the address field, not a serial port that fails to reopen or a lost link. A failed
+   (-8201), and nothing is remembered. With an address the printer named, only such a refusal
+   (or an answer that does not decrypt) brings up the address field, not a serial port that
+   fails to reopen or a lost link: the next press reads it again. With a typed or remembered
+   address, any failure of the legacy link does, except a port that never opened. A failed
    open there costs up to about 8 s (no iAP2 detect or SYN).
 5. If that does not work either (no such port, iAP2 failing, no address named): the app asks
    for the address. The field only appears then; on a phone with a collapsed "Where do I find
