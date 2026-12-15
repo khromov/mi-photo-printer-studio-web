@@ -169,6 +169,63 @@ describe('opening the iAP2 route', () => {
 	});
 });
 
+describe('reading only the address (the serial route on Android)', () => {
+	async function readAddress(options: FakeAccessoryPortOptions = {}) {
+		const mock = fakeAccessoryPort(options);
+		const log: string[] = [];
+		const steps: string[] = [];
+		const result = await Iap2Transport.readAddress(mock.port as unknown as SerialPortLike, {
+			timing: FAST_IAP2,
+			log: (text) => log.push(text),
+			onStep: (step) => steps.push(step)
+		}).catch((error: unknown) => ({ error }));
+		return { ...mock, result, log, steps };
+	}
+
+	it('sets up iAP2 to the identification, returns the address and closes the port: no session, no Hannto frame', async () => {
+		const { accessories, calls, log, port, result, steps } = await readAddress();
+		expect(result).toEqual({ address: TEST_BLUETOOTH_MAC, problem: null });
+		const [accessory] = accessories;
+		expect(accessory.ea).toBeNull();
+		expect(accessory.eaStops).toBe(0);
+		expect(accessory.frames).toEqual([]);
+		expect(accessory.violations).toEqual([]);
+		expect(calls.opens).toBe(1);
+		expect(calls.closes).toBe(1);
+		expect(port.readable).toBeNull();
+		expect(steps).toEqual(['linking']);
+		// The address itself is never logged, and no path is announced: this link carries none.
+		expect(log.join('\n')).not.toContain(TEST_BLUETOOTH_MAC);
+		expect(log.some((line) => /plaintext|legacy path|External Accessory session \d+ started/.test(line))).toBe(false);
+	});
+
+	it('no usable address named: null, with the reason; still no session', async () => {
+		const { accessories, calls, result } = await readAddress({ accessory: { bluetoothAddress: null } });
+		expect(result).toEqual({ address: null, problem: expect.stringMatching(/no Bluetooth address in the transport component/) });
+		expect(accessories[0].ea).toBeNull();
+		expect(calls.closes).toBe(1);
+	});
+
+	it('tries a failed first open once more at once, as open does', async () => {
+		const { calls, result, steps } = await readAddress({ failOpens: 1 });
+		expect(result).toEqual({ address: TEST_BLUETOOTH_MAC, problem: null });
+		expect(calls.opens).toBe(2);
+		expect(steps).toEqual(['retrying', 'linking']);
+	});
+
+	it('nothing iAP2 on the port: stage "detect", and the port is closed again', async () => {
+		const { calls, result } = await readAddress({ accessory: { sendsDetect: false, answersDetect: false } });
+		expect(result).toEqual({ error: expect.objectContaining({ stage: 'detect', code: 'timeout' }) });
+		expect(calls.closes).toBe(1);
+	});
+
+	it('a port that opens without streams: stage "open", closed again', async () => {
+		const { calls, result } = await readAddress({ noStreams: true });
+		expect(result).toEqual({ error: expect.objectContaining({ stage: 'open', portOpened: true }) });
+		expect(calls.closes).toBe(1);
+	});
+});
+
 describe('printing over iAP2', () => {
 	it('prints on the legacy path: print_job channel 16, one 918-byte frame per packet, the frames numbered, the image intact', async () => {
 		// A resend timeout a busy test machine cannot trip: this test counts packets.

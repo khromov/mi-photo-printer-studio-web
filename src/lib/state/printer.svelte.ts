@@ -139,6 +139,10 @@ const ACCESSORY_STEP: Record<'opening' | Iap2Step | 'checking', string> = {
 
 const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
 
+/** The address field holds something that is not an address. */
+export const INVALID_ADDRESS =
+	"That doesn't look like a Bluetooth address. It's six pairs of letters and digits, like 12:34:56:78:9A:BC.";
+
 /** While the serial route reads the address of a printer not added to Mi Home from the printer. */
 const ADDRESS_STEP = "Getting the printer's Bluetooth address from it…";
 
@@ -207,6 +211,14 @@ function describe(error: unknown): string {
 		return 'The browser blocked access to the printer. Check the site permissions and try again.';
 	}
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The printer refused a legacy request (-8201) or its answer did not decrypt: on a link whose
+ * probe the printer refused, that means the address keying it is wrong.
+ */
+function isAddressRefusal(error: unknown): boolean {
+	return isNotActivatedRefusal(error) || isPrinterError(error, 'unexpected-reply');
 }
 
 function describeConnectFailure(error: unknown, link: Link): string {
@@ -490,6 +502,11 @@ export class Printer {
 		if (this.directBluetooth) {
 			// Only the legacy path needs it, and only for a printer not added to Mi Home.
 			const mac = normalizeMac(this.bluetoothMac);
+			if (this.addressNeeded && mac === null && this.bluetoothMac.trim() !== '') {
+				// Typed into the field, but not an address: say so rather than go on without it.
+				this.message = INVALID_ADDRESS;
+				return;
+			}
 			let port: SerialPortLike;
 			try {
 				port = (await grantedBluetoothPort()) ?? (await requestBluetoothPort());
@@ -539,8 +556,9 @@ export class Printer {
 					this.message = ADDRESS_NEEDED;
 					return;
 				}
-				// Not added to Mi Home, and the address did not work: show it, to be corrected.
-				if (seen.refused) this.addressNeeded = true;
+				// Not added to Mi Home, and the address did not work: show it, to be corrected. Not when
+				// the link failed some other way (the reopen, a lost link): the address was not refused.
+				if (seen.refused && isAddressRefusal(error)) this.addressNeeded = true;
 				// The browser cannot tell us which device a port belongs to, so the port may be the
 				// wrong one (another paired device). Forget it, so the next try shows the list,
 				// unless the printer has answered on it.
@@ -1087,9 +1105,9 @@ export class Printer {
 	 * accessory channel (iAP2), where the printer names its own Bluetooth address in its
 	 * identification, as on the Mac's route. Chrome on Android allows that port along with the
 	 * serial port picked in the chooser (`grantedAccessoryPort`); without it, or should anything
-	 * fail there, null, and the user is asked for the address. Opens the port, sets up iAP2 and
-	 * closes it again: no Hannto frame is sent there. Only an address from the identification
-	 * counts; the legacy connection then proves it.
+	 * fail there, null, and the user is asked for the address. `Iap2Transport.readAddress` opens
+	 * the port, sets up iAP2 up to the identification and closes it again: no External Accessory
+	 * session, no Hannto frame. The legacy connection then proves the address.
 	 */
 	async #addressFromAccessory(): Promise<string | null> {
 		let port: SerialPortLike | null;
@@ -1103,21 +1121,21 @@ export class Printer {
 			return null;
 		}
 		this.connectStep = ADDRESS_STEP;
-		let transport: Iap2Transport | null = null;
 		try {
-			transport = await Iap2Transport.open(port, { timing: this.#iap2Timing, log: (text) => this.#note(text) });
-			const named = transport.addressSource === 'identification' ? transport.address : null;
+			const { address, problem } = await Iap2Transport.readAddress(port, {
+				timing: this.#iap2Timing,
+				log: (text) => this.#note(text)
+			});
 			this.#note(
-				named
+				address
 					? "read the printer's Bluetooth address from its accessory channel (iAP2 identification)"
-					: "the printer's accessory channel named no usable Bluetooth address"
+					: `the printer's accessory channel named no usable Bluetooth address (${problem ?? 'none'})`
 			);
-			return named;
+			return address;
 		} catch (error) {
 			this.#note(`could not read the printer's Bluetooth address from its accessory channel: ${describe(error)}`);
 			return null;
 		} finally {
-			await transport?.close().catch(() => {});
 			this.connectStep = null;
 		}
 	}

@@ -325,13 +325,14 @@ route is legacy from the start, below), one link per path and one wire per link
    the user has picked the printer's serial port, `getPorts()` also returns its iAP2 port
    (service class `00000000-deca-fade-deca-deafdecacaff`, channel 22) and the WeChat one; no
    second chooser. The app opens that port only if exactly one is allowed, runs the iAP2 set-up
-   as on the Mac's route (below) up to the identification and the External Accessory session,
-   takes the address from identification parameter 17/3, and closes the port again. No Hannto
-   frame goes there. It then reopens the serial port in legacy with that address, as in 3,
+   as on the Mac's route (below), but only up to the identification
+   (`Iap2Transport.readAddress`), takes the address from identification parameter 17/3, and
+   closes the port again. No External Accessory session and no Hannto frame go there. It then reopens the serial port in legacy with that address, as in 3,
    and remembers the address once that connection works. Browsers cannot say which device a
    port belongs to, so a wrong address there (another accessory) is only refused by the printer
-   (-8201), and nothing is remembered. A failed open there costs up to about 8 s (no iAP2 detect
-   or SYN).
+   (-8201), and nothing is remembered; only such a refusal (or an answer that does not decrypt)
+   brings up the address field, not a serial port that fails to reopen or a lost link. A failed
+   open there costs up to about 8 s (no iAP2 detect or SYN).
 5. If that does not work either (no such port, iAP2 failing, no address named): the app asks
    for the address. The field only appears then; on a phone with a collapsed "Where do I find
    it?" (Settings → Connected devices → the printer; the address ends like the printer's name,

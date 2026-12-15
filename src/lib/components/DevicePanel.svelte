@@ -185,8 +185,8 @@
 						{:else if phoneBluetooth}
 							It's in your phone's Bluetooth settings.
 						{:else}
-							Pair the printer with this computer first. Its address is in your Bluetooth settings, and
-							connecting once by USB fills it in.
+							Pair the printer with this computer first. Its address is in your Bluetooth settings{#if printer.usbSupported},
+								and connecting once by USB fills it in{/if}.
 						{/if}
 					</p>
 					{#if phoneBluetooth}
@@ -203,7 +203,7 @@
 						</details>
 					{/if}
 				{/if}
-				<button type="submit" class="btn wide" disabled={connecting}>
+				<button type="submit" class="btn wide" disabled={connecting || (printer.addressNeeded && macTyped && !macValid)}>
 					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
 						<path d="m4.5 5.5 8 7L9 15.5v-13l3.5 3-8 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
 					</svg>
