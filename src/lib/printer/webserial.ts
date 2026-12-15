@@ -86,6 +86,12 @@ function isSppPort(port: SerialPortLike): boolean {
 	return id === 0x1101 || (typeof id === 'string' && id.toLowerCase() === BLUETOOTH.sppServiceClassId);
 }
 
+/** Is this the printer's Apple accessory (iAP2) record? */
+function isAccessoryPort(port: SerialPortLike): boolean {
+	const id = port.getInfo().bluetoothServiceClassId;
+	return typeof id === 'string' && id.toLowerCase() === BLUETOOTH.accessoryServiceClassId;
+}
+
 /**
  * The Bluetooth serial port this site was already allowed to use, if there is exactly one: a
  * repeat connection then needs no chooser. Null otherwise (call requestBluetoothPort).
@@ -94,6 +100,20 @@ export async function grantedBluetoothPort(): Promise<SerialPortLike | null> {
 	const api = serial();
 	if (!api) return null;
 	const ports = (await api.getPorts()).filter(isSppPort);
+	return ports.length === 1 ? ports[0] : null;
+}
+
+/**
+ * The printer's Apple accessory port (iAP2, channel 22) this site may already use, if there is
+ * exactly one; null otherwise. Chrome on Android grants every port of the device picked in the
+ * chooser, so after the user picks the printer's serial port this one is allowed too, and
+ * nothing is shown. The browser cannot say which device a port belongs to: whatever is read
+ * there is only used if the printer then accepts it.
+ */
+export async function grantedAccessoryPort(): Promise<SerialPortLike | null> {
+	const api = serial();
+	if (!api) return null;
+	const ports = (await api.getPorts()).filter(isAccessoryPort);
 	return ports.length === 1 ? ports[0] : null;
 }
 

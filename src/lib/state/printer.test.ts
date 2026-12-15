@@ -24,6 +24,8 @@ import {
 
 const serial = vi.hoisted(() => ({
 	granted: null as unknown,
+	/** The printer's Apple accessory port the site may already use (Chrome on Android), or null. */
+	accessory: null as unknown,
 	/** Runs while the app asks for the granted port (to let something happen meanwhile). */
 	onGranted: null as (() => void) | null,
 	request: vi.fn(),
@@ -39,6 +41,7 @@ vi.mock('../printer/webserial', () => ({
 		serial.onGranted?.();
 		return serial.granted;
 	},
+	grantedAccessoryPort: async () => serial.accessory,
 	requestBluetoothPort: serial.request,
 	WebSerialTransport: { open: serial.open, reopen: serial.reopen }
 }));
@@ -160,6 +163,7 @@ let current: InstanceType<typeof Printer> | null = null;
 
 beforeEach(() => {
 	serial.granted = null;
+	serial.accessory = null;
 	serial.onGranted = null;
 	serial.request.mockReset().mockResolvedValue({ getInfo: () => ({}) });
 	serial.open.mockReset();
@@ -1186,6 +1190,150 @@ describe('on a Mac in Chrome or Edge: the accessory channel (iAP2) first', () =>
 		expect(accessory.eaStops).toBe(1);
 		expect(mock.calls.closes).toBe(1);
 		expect(current.notice).toMatch(/^Disconnected\./);
+	});
+});
+
+/* ------------------------- the serial route: the address from the accessory channel (Android) */
+
+describe("the serial route, no address known: the printer's own, from its accessory channel", () => {
+	/** A phone: the serial route, no bridge, no address remembered or typed. */
+	function phone() {
+		const printer = printerOn({ address: '' });
+		printer.bridgeSupported = false;
+		return printer;
+	}
+
+	it('a printer not added to Mi Home connects in legacy with the address it names, nothing typed', async () => {
+		const stored = rememberedStorage();
+		current = phone();
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		serial.accessory = serialPort();
+		const links = serialLinks();
+		const accessories = accessoryLinks();
+		let probeClosedFirst: boolean | null = null;
+		const open = iap2.open.getMockImplementation()!;
+		iap2.open.mockImplementation(async (...args: unknown[]) => {
+			probeClosedFirst = links[0]?.closed ?? null;
+			return open(...args);
+		});
+		await current.connectBluetooth();
+
+		expect(current.connection).toBe('connected');
+		expect(current.bluetoothRoute).toBe('direct');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(current.addressNeeded).toBe(false);
+		expect(current.message).toBeNull();
+		expect(current.connectStep).toBeNull();
+		expect(serial.request).toHaveBeenCalledTimes(1);
+		// The accessory port only after the probe's link closed, and closed again: no Hannto frame there.
+		expect(iap2.open).toHaveBeenCalledExactlyOnceWith(serial.accessory, expect.anything());
+		expect(probeClosedFirst).toBe(true);
+		expect(accessories[0].closed).toBe(true);
+		expect(accessories[0].bluetoothFrames).toEqual([]);
+		// The probe on its own link, then legacy on a fresh one, keyed (and checked) with that address.
+		expect(serial.reopen).toHaveBeenCalledExactlyOnceWith(port, TEST_BLUETOOTH_MAC);
+		expect(links.map(encryptions)).toEqual([[ENCRYPTION.none], expect.arrayContaining([ENCRYPTION.legacyRc4])]);
+		expect(encryptions(links[1]).every((type) => type === ENCRYPTION.legacyRc4)).toBe(true);
+		expect(logged(current, /reading its Bluetooth address from the printer's accessory channel/)).toBe(true);
+		expect(logged(current, /legacy path, with the address the printer named on its accessory channel/)).toBe(true);
+		// The address worked: remembered, so the next connection needs no accessory channel.
+		expect(current.bluetoothMac).toBe(TEST_BLUETOOTH_MAC);
+		expect(stored.get(MAC_STORAGE_KEY)).toBe(TEST_BLUETOOTH_MAC);
+	});
+
+	it('says what it is doing while it reads the address', async () => {
+		current = phone();
+		serial.accessory = serialPort();
+		serialLinks();
+		let step: string | null = null;
+		iap2.open.mockImplementation(async () => {
+			step = current?.connectStep ?? null;
+			return accessoryLink();
+		});
+		await current.connectBluetooth();
+		expect(step).toBe("Getting the printer's Bluetooth address from it…");
+		expect(current.connection).toBe('connected');
+		expect(current.connectStep).toBeNull();
+	});
+
+	it('without the accessory port: asks for the address, as before', async () => {
+		current = phone();
+		const links = serialLinks();
+		await current.connectBluetooth();
+		expect(iap2.open).not.toHaveBeenCalled();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toBe(ADDRESS_NEEDED);
+		expect(links).toHaveLength(1);
+	});
+
+	it('when the accessory channel fails: asks for the address, saying why in the log', async () => {
+		current = phone();
+		serial.accessory = serialPort();
+		const links = serialLinks();
+		iap2.open.mockRejectedValue(new Iap2Error('detect', 'timeout', 'Nothing came back on the Bluetooth port (no iAP2 detect or SYN).'));
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toBe(ADDRESS_NEEDED);
+		expect(current.connectStep).toBeNull();
+		expect(links).toHaveLength(1);
+		expect(logged(current, /could not read the printer's Bluetooth address from its accessory channel: Nothing came back/)).toBe(true);
+	});
+
+	it('when the identification names no address: asks for it, and nothing else is tried', async () => {
+		current = phone();
+		serial.accessory = serialPort();
+		const links = serialLinks();
+		const accessory = Object.assign(fakePrinter({ activated: true }), { address: null, addressSource: null });
+		iap2.open.mockResolvedValue(accessory);
+		await current.connectBluetooth();
+		expect(accessory.closed).toBe(true);
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toBe(ADDRESS_NEEDED);
+		expect(links).toHaveLength(1);
+	});
+
+	it('a wrong address there (another device): refused on legacy, the field shown, nothing remembered', async () => {
+		const stored = rememberedStorage();
+		current = phone();
+		serial.accessory = serialPort();
+		serialLinks();
+		accessoryLinks({}, OTHER_MAC);
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.addressNeeded).toBe(true);
+		expect(current.message).toMatch(/-8201/);
+		expect(stored.has(MAC_STORAGE_KEY)).toBe(false);
+		expect(current.bluetoothMac).toBe('');
+	});
+
+	it('not consulted with an address known, nor for a printer added to Mi Home', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		serial.accessory = serialPort();
+		serialLinks();
+		accessoryLinks();
+		await current.connectBluetooth();
+		expect(current.bluetoothPath).toBe('legacy');
+		await current.disconnect();
+
+		current = phone();
+		serialLinks({ activated: true });
+		await current.connectBluetooth();
+		expect(current.bluetoothPath).toBe('plain');
+		expect(iap2.open).not.toHaveBeenCalled();
+	});
+
+	it('not consulted through the bridge, which has the address from the pairing', async () => {
+		current = printerOn({ mac: true, address: '' });
+		serial.accessory = serialPort();
+		runningBridge();
+		await current.connectBluetooth();
+		expect(current.bluetoothRoute).toBe('bridge');
+		expect(current.bluetoothPath).toBe('legacy');
+		expect(iap2.open).not.toHaveBeenCalled();
 	});
 });
 

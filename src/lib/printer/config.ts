@@ -200,6 +200,13 @@ export const USB = {
 export const BLUETOOTH = {
 	/** Serial Port Profile. The port chooser only lists Bluetooth ports with this service. */
 	sppServiceClassId: '00001101-0000-1000-8000-00805f9b34fb',
+	/**
+	 * The printer's Apple accessory record (RFCOMM channel 22, iAP2). Where the browser opens
+	 * ports by this id (Chrome on Android), the app reads the printer's Bluetooth address there
+	 * when a printer not added to Mi Home needs one. Chrome on Android grants a site every
+	 * port of the printer picked in the chooser, this one included, so no second chooser.
+	 */
+	accessoryServiceClassId: '00000000-deca-fade-deca-deafdecacaff',
 	/** Web Serial requires a baud rate; RFCOMM ignores it. */
 	baudRate: 115200,
 	/** Web Serial receive buffer, bytes. */

@@ -37,6 +37,10 @@
 
 	const connecting = $derived(printer.connection === 'connecting');
 	const macTyped = $derived(printer.bluetoothMac.trim() !== '');
+	/** A phone (no bridge) whose browser reaches the printer by itself: Chrome on Android. */
+	const phoneBluetooth = $derived(printer.directBluetooth && !printer.bridgeSupported);
+	/** "Chrome", "Edge" or "the browser", for the setup steps. */
+	const browser = $derived(printer.browserName);
 
 	// Seconds since a Bluetooth connection attempt started: the Mac's direct route can take a
 	// while, and a running count shows it is not stuck.
@@ -146,6 +150,18 @@
 					void printer.connectBluetooth();
 				}}
 			>
+				{#if phoneBluetooth && !printer.addressNeeded}
+					<!-- Chrome on Android lists no printer if Bluetooth or its nearby-devices permission was
+					     switched on while it ran (seen on a fresh install): hence step 3. -->
+					<ol class="setup hint">
+						<li>Switch the printer on and pair it in your phone's Bluetooth settings.</li>
+						<li>Press <strong>Connect over Bluetooth</strong>. If {browser} asks to find nearby devices, allow it.</li>
+						<li>
+							Printer not in the list? Close {browser} completely (swipe it away from your recent apps), open it
+							again and press <strong>Connect over Bluetooth</strong> again.
+						</li>
+					</ol>
+				{/if}
 				{#if printer.directBluetooth && printer.addressNeeded}
 					<!-- Only for a printer not added to Mi Home: the legacy path is keyed from it. -->
 					<label for="bt-address" class="eyebrow">Printer's Bluetooth address</label>
@@ -166,10 +182,26 @@
 					<p id="bt-help" class="hint">
 						{#if macTyped && !macValid}
 							Six pairs of hex digits, like 12:34:56:78:9A:BC.
+						{:else if phoneBluetooth}
+							It's in your phone's Bluetooth settings.
 						{:else}
-							Pair the printer with this computer first. Its address is in your Bluetooth settings.
+							Pair the printer with this computer first. Its address is in your Bluetooth settings, and
+							connecting once by USB fills it in.
 						{/if}
 					</p>
+					{#if phoneBluetooth}
+						<details class="more hint">
+							<summary>Where do I find it?</summary>
+							<ol>
+								<li>Open your phone's <strong>Settings</strong>, then <strong>Connected devices</strong> (on some phones, <strong>Bluetooth</strong>).</li>
+								<li>Tap the printer, or the ⚙ next to it. If it isn't listed, look under <strong>Saved devices</strong> → <strong>See all</strong>.</li>
+								<li>
+									The address is near the bottom, like <code>12:34:56:78:9A:BC</code>. It ends like the printer's name: <em>…1S-B146</em>
+									→ <code>…:B1:46</code>.
+								</li>
+							</ol>
+						</details>
+					{/if}
 				{/if}
 				<button type="submit" class="btn wide" disabled={connecting}>
 					<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -425,6 +457,26 @@
 	.tip svg {
 		flex: none;
 		color: var(--ink-soft);
+	}
+
+	.setup,
+	.more ol {
+		margin: 0;
+		padding-left: 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.more ol {
+		margin-top: 6px;
+	}
+
+	.more summary {
+		cursor: pointer;
+		width: fit-content;
+		color: var(--ink);
+		font-weight: 600;
 	}
 
 	.bridge-help ol {
