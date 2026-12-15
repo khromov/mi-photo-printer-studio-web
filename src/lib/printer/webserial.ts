@@ -169,14 +169,17 @@ export class WebSerialTransport implements Transport {
 	 * Open `port` again right after a transport on it was closed: a fresh RFCOMM link to the
 	 * same printer, without the chooser (the printer fixes each link's mode with its first
 	 * frame, so a link that carried plaintext cannot go on in legacy). The system may need a
-	 * moment to let go of the old link, so an open that fails is retried for a short while.
+	 * moment to let go of the old link, so an open that fails is retried for a while: 6 s by
+	 * default. Seen live on Android 13 (Chrome 158), right after the printer's accessory channel
+	 * closed: one attempt failed at once, the next took 2.8 s to open, 3.5 s in all; another
+	 * time the first attempt opened in 0.2 s.
 	 */
 	static async reopen(
 		port: SerialPortLike,
 		mac: string | null,
 		options: { timeoutMs?: number; retryMs?: number } = {}
 	): Promise<WebSerialTransport> {
-		const deadline = Date.now() + (options.timeoutMs ?? 3000);
+		const deadline = Date.now() + (options.timeoutMs ?? 6000);
 		for (;;) {
 			try {
 				return await WebSerialTransport.open(port, mac);

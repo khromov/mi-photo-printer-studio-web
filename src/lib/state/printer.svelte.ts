@@ -142,7 +142,7 @@ const BRIDGE_STEP = 'Trying the Pocket Print bridge…';
 
 /** The address field holds something that is not an address. */
 export const INVALID_ADDRESS =
-	"That doesn't look like a Bluetooth address. It's six pairs of letters and digits, like 12:34:56:78:9A:BC.";
+	"That doesn't look like a Bluetooth address. It's six pairs of the digits 0–9 and the letters A–F, like 12:34:56:78:9A:BC (the digit 0, never the letter O).";
 
 /** While the serial route reads the address of a printer not added to Mi Home from the printer. */
 const ADDRESS_STEP = "Getting the printer's Bluetooth address from it…";

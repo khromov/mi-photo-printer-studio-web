@@ -318,6 +318,26 @@ describe('the whole Bluetooth stack over Web Serial', () => {
 		expect(stuck.port.open.mock.calls.length).toBeGreaterThan(1);
 	});
 
+	it('by default keeps trying for 6 s: seen live, the port took 3.5 s to open again after the accessory channel', async () => {
+		vi.useFakeTimers();
+		try {
+			// 12 failures 300 ms apart: the 13th open, 3.6 s in, works.
+			const slow = mockPort({ failOpens: 12 });
+			const pending = WebSerialTransport.reopen(slow.serialPort, TEST_BLUETOOTH_MAC);
+			await vi.advanceTimersByTimeAsync(4000);
+			const transport = await pending;
+			expect(slow.port.open).toHaveBeenCalledTimes(13);
+			await transport.close();
+
+			const stuck = mockPort({ failOpens: 1000 });
+			const failed = WebSerialTransport.reopen(stuck.serialPort, TEST_BLUETOOTH_MAC).catch((e: unknown) => e);
+			await vi.advanceTimersByTimeAsync(6500);
+			expect(isPrinterError(await failed, 'transport')).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('loses the connection cleanly when the link drops mid-request', async () => {
 		const printer = new FakePrinter({ bluetoothMac: TEST_BLUETOOTH_MAC, silentMethods: ['mixed_status'] });
 		const { serialPort, drop } = mockPort({ printer });

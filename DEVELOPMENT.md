@@ -314,7 +314,7 @@ route is legacy from the start, below), one link per path and one wire per link
    -8201 of a printer not added to Mi Home, and also an answer that cannot be read or no answer
    within 5 s, which such a printer has never been seen to give and can no longer be tried
    here. Direct route: the port is closed and the same, already allowed, port opened again (no
-   chooser; an open that fails right away is retried for up to 3 s while the system lets go
+   chooser; an open that fails right away is retried for up to 6 s while the system lets go
    of the old link). Bridge: the bridge takes one open per session, so the app closes the
    session, waits until its socket has closed, and opens through a new one
    (`BridgeSession.reopen`); see the bridge below for how it hands the printer over. A late
