@@ -1379,6 +1379,21 @@ describe("the serial route, no address known: the printer's own, from its access
 		expect(current.message).not.toMatch(/picked the printer in the list/);
 	});
 
+	it('after an unanswered probe, any answer on the legacy link comes from the printer: its port is kept', async () => {
+		current = printerOn();
+		current.bridgeSupported = false;
+		const port = serialPort();
+		serial.request.mockResolvedValue(port);
+		serialLinks({ silentToPlaintext: true, status: [] as unknown as FakePrinterOptions['status'] });
+		await current.connectBluetooth();
+		expect(current.connection).toBe('disconnected');
+		expect(current.message).toMatch(/mixed_status came back in an unknown shape/);
+		expect(current.message).not.toMatch(/picked the printer in the list/);
+		expect(port.forget).not.toHaveBeenCalled();
+		// It answered under the key: the address is not in question.
+		expect(current.addressNeeded).toBe(false);
+	});
+
 	it('a remembered address the printer answered under (a reply of an unknown shape): proven, so no field', async () => {
 		current = printerOn();
 		current.bridgeSupported = false;

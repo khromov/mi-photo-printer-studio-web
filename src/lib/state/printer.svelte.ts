@@ -586,15 +586,15 @@ export class Printer {
 				// Not added to Mi Home, and the legacy link with the address failed: show the field if that
 				// puts the address in question, so it can be corrected (`questionsAddress`). For the address
 				// the printer named, also hide a field left from an earlier attempt: nothing typed to keep.
+				// An answer on the legacy link, whatever it said, came from the printer.
+				if (seen.legacy && (isPrinterError(error, 'rpc') || isPrinterError(error, 'unexpected-reply'))) seen.printer = true;
 				if (seen.refused) {
 					const questioned = questionsAddress(error, mac !== null);
 					if (mac === null) this.addressNeeded = questioned;
 					else if (questioned) this.addressNeeded = true;
 				} else if (seen.legacy && (isNotActivatedRefusal(error) || error instanceof UnreadableReplyError)) {
 					// The probe failed some other way (silence, say), and then the printer refused the
-					// legacy key or answered in a way it did not decrypt: the address is wrong, and it is
-					// the printer that said so.
-					seen.printer = true;
+					// legacy key or answered in a way it did not decrypt: the address is wrong.
 					this.addressNeeded = true;
 				}
 				// The browser cannot tell us which device a port belongs to, so the port may be the
